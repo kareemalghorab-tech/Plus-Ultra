@@ -1,0 +1,34 @@
+en
+34 checks passed
+all checks passed
+History OK
+Report filters OK
+Merge tests OK
+Plus Ultra: modes, language, CSV, JSON, prediction and profile checks OK
+Power rules OK
+review ok
+StudyEngine & smart PowerRule OK
+V10Test OK
+V20Test OK (40 checks)
+V22Test OK (53 checks)
+V30Test OK (48 checks)
+sleep 62.79562821515155 off 83.97977786429834 drain 0.7576395319471337 wifi 23.1 radio 56.0
+V31Test OK
+V6Test OK
+ar
+34 checks passed
+all checks passed
+History OK
+Report filters OK
+Merge tests OK
+Plus Ultra: modes, language, CSV, JSON, prediction and profile checks OK
+Power rules OK
+review ok
+StudyEngine & smart PowerRule OK
+V10Test OK
+V20Test OK (40 checks)
+V22Test OK (53 checks)
+V30Test OK (48 checks)
+sleep 62.79562821515155 off 83.97977786429834 drain 0.7576395319471337 wifi 23.1 radio 56.0
+V31Test OK
+V6Test OK
