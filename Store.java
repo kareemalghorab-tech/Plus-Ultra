@@ -7,7 +7,7 @@ import java.util.*;
 
 class Store extends SQLiteOpenHelper {
  static final String DB_NAME = "pulsek.db";
- static final int DB_VERSION = 7;
+ static final int DB_VERSION = 8;
  static final String TABLE = "samples";
  static final String CHARGES_TABLE = "charges";
  static final String AI_TABLE = "ai_actions";
@@ -125,6 +125,17 @@ class Store extends SQLiteOpenHelper {
    + "est_capacity_mah REAL"
    + ")"
   );
+  dedupAndIndexCharges(db);
+ }
+
+ private void dedupAndIndexCharges(SQLiteDatabase db) {
+  // Preserve existing records: deduplicate any prior duplicate (start_ts, end_ts)
+  // rows by keeping the highest id before enforcing the unique index.
+  db.execSQL(
+   "DELETE FROM " + CHARGES_TABLE + " WHERE id NOT IN ("
+   + "SELECT MAX(id) FROM " + CHARGES_TABLE + " GROUP BY start_ts, end_ts)"
+  );
+  db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_charges_span ON " + CHARGES_TABLE + "(start_ts, end_ts)");
  }
 
  private void createAiTable(SQLiteDatabase db) {
@@ -174,6 +185,9 @@ class Store extends SQLiteOpenHelper {
   }
   if (oldVersion < 7) {
    createAutopilotTable(db);
+  }
+  if (oldVersion < 8) {
+   dedupAndIndexCharges(db);
   }
  }
 
@@ -288,9 +302,7 @@ class Store extends SQLiteOpenHelper {
   db.delete(CHARGES_TABLE, null, null);
  }
 
- synchronized void insertCharge(ChargeTracker.Session s) {
-  if (s == null || s.endTs <= s.startTs) return;
-  SQLiteDatabase db = getWritableDatabase();
+ private long insertChargeRow(SQLiteDatabase db, ChargeTracker.Session s) {
   ContentValues cv = new ContentValues();
   cv.put("start_ts", s.startTs);
   cv.put("end_ts", s.endTs);
@@ -303,11 +315,48 @@ class Store extends SQLiteOpenHelper {
   cv.put("max_ma", s.maxMa);
   cv.put("plug_type", s.plugType);
   if (s.estCapacityMah > 0) cv.put("est_capacity_mah", s.estCapacityMah); else cv.putNull("est_capacity_mah");
-  db.insert(CHARGES_TABLE, null, cv);
+  return db.insertWithOnConflict(CHARGES_TABLE, null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+ }
+
+ private boolean chargeExists(SQLiteDatabase db, long startTs, long endTs) {
+  Cursor c = db.rawQuery(
+   "SELECT 1 FROM " + CHARGES_TABLE + " WHERE start_ts=? AND end_ts=? LIMIT 1",
+   new String[]{String.valueOf(startTs), String.valueOf(endTs)}
+  );
+  try {
+   return c.moveToFirst();
+  } finally {
+   c.close();
+  }
+ }
+
+ private void pruneCharges(SQLiteDatabase db) {
   db.execSQL(
    "DELETE FROM " + CHARGES_TABLE + " WHERE id NOT IN ("
    + "SELECT id FROM " + CHARGES_TABLE + " ORDER BY end_ts DESC, id DESC LIMIT " + MAX_CHARGES + ")"
   );
+ }
+
+ synchronized boolean insertCharge(ChargeTracker.Session s) {
+  if (s == null || s.endTs <= s.startTs) return false;
+  SQLiteDatabase db = getWritableDatabase();
+  db.beginTransaction();
+  try {
+   long rowId = insertChargeRow(db, s);
+   if (rowId == -1L) {
+    if (chargeExists(db, s.startTs, s.endTs)) {
+     // Idempotent success: duplicate retry after process death following commit.
+     db.setTransactionSuccessful();
+     return true;
+    }
+    return false;
+   }
+   pruneCharges(db);
+   db.setTransactionSuccessful();
+   return true;
+  } finally {
+   db.endTransaction();
+  }
  }
 
  synchronized List<ChargeTracker.Session> loadCharges() {
@@ -339,14 +388,23 @@ class Store extends SQLiteOpenHelper {
   if (incoming == null || incoming.isEmpty()) return 0;
   HashSet<String> seen = new HashSet<>();
   for (ChargeTracker.Session s : loadCharges()) seen.add(s.startTs + ":" + s.endTs);
+  SQLiteDatabase db = getWritableDatabase();
   int added = 0;
-  for (ChargeTracker.Session s : incoming) {
-   if (s == null || s.endTs <= s.startTs) continue;
-   String k = s.startTs + ":" + s.endTs;
-   if (seen.contains(k)) continue;
-   seen.add(k);
-   insertCharge(s);
-   added++;
+  db.beginTransaction();
+  try {
+   for (ChargeTracker.Session s : incoming) {
+    if (s == null || s.endTs <= s.startTs) continue;
+    String k = s.startTs + ":" + s.endTs;
+    if (seen.contains(k)) continue;
+    if (insertChargeRow(db, s) != -1L) {
+     seen.add(k);
+     added++;
+    }
+   }
+   if (added > 0) pruneCharges(db);
+   db.setTransactionSuccessful();
+  } finally {
+   db.endTransaction();
   }
   return added;
  }

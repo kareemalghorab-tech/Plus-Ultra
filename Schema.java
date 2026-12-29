@@ -18,7 +18,7 @@ final class Schema {
      case "autopilot_level":if(!v.matches("[0-3]"))return false;break;
      case "budget_target_pct":if(!v.matches("[1-5][0-9]|60"))return false;break;
      case "budget_charge_hour":if(!v.matches("[0-9]|1[0-9]|2[0-3]"))return false;break;
-     case "expires_at_ms":if(!v.matches("[0-9]{13}"))return false;break;
+     case "expires_at_ms":if(!v.equals("0")&&!v.matches("[0-9]{13}"))return false;break;
      case "explanation":if(!v.startsWith("\""))return false;break;
      case "mode":if(!v.matches("[0-9]|1[0-2]"))return false;break;
      case "timeout_tier1_ms":case "timeout_tier2_ms":

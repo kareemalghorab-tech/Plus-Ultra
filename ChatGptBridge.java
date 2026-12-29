@@ -54,10 +54,12 @@ class ChatGptBridge {
   json = json.substring(fStart, fEnd + 1);
 
   if(!Schema.valid(json,false)){rec.error=Lang.pick("Invalid recommendation format or field value","صيغة التوصية أو قيمة أحد الحقول غير صالحة");return rec;}
-  String lower = json.toLowerCase(Locale.ROOT);
-  if (lower.contains("\"cmd\"") || lower.contains("\"command\"") || lower.contains("\"shell\"")
-      || lower.contains("\"exec\"") || lower.contains("\"script\"") || lower.contains("su ")
-      || lower.contains("pm uninstall") || lower.contains("rm -") || lower.contains("setprop")) {
+  // Scan structural JSON outside the display-only explanation string so harmless
+  // prose (e.g. "avoid su commands" or "do not run rm -rf") does not false-positive.
+  String structuralLower = stripExplanationValue(json).toLowerCase(Locale.ROOT);
+  if (structuralLower.contains("\"cmd\"") || structuralLower.contains("\"command\"") || structuralLower.contains("\"shell\"")
+      || structuralLower.contains("\"exec\"") || structuralLower.contains("\"script\"") || structuralLower.contains("su ")
+      || structuralLower.contains("pm uninstall") || structuralLower.contains("rm -") || structuralLower.contains("setprop")) {
    rec.error = Lang.pick("Rejected JSON: contains shell commands or unsafe fields.","تم رفض JSON لأنه يحتوي على أوامر shell أو حقول غير آمنة.");
    return rec;
   }
@@ -131,6 +133,10 @@ class ChatGptBridge {
   return rec;
  }
 
+ private static String stripExplanationValue(String json) {
+  return Pattern.compile("(\"explanation\"\\s*:\\s*)\"[^\"]{0,240}\"").matcher(json).replaceAll("$1\"\"");
+ }
+
  private static String stripNestedObjects(String json) {
   if (json.length() < 2) return json;
   String inner = json.substring(1, json.length() - 1);
@@ -159,12 +165,20 @@ class ChatGptBridge {
   if (r.mode != null) sb.append(Lang.pick("• Mode: ","• الوضع: ")).append(PowerMode.of(r.mode).label).append(" (").append(r.mode).append(")\n");
   if (r.autopilotLevel != null) sb.append(Lang.pick("• Autopilot level: ","• مستوى Autopilot: ")).append(AutopilotEngine.levelLabelAr(r.autopilotLevel)).append('\n');
   if (r.budgetTargetPct != null) sb.append(Lang.pick("• Battery target: ","• هدف البطارية: ")).append(r.budgetTargetPct).append("%\n");
+  if (r.budgetChargeHour != null) sb.append(Lang.pick("• Target charge hour: ","• ساعة الشحن المستهدفة: ")).append(String.format(Locale.US, "%02d:00", r.budgetChargeHour)).append('\n');
   if (r.predictivePeak != null) sb.append("• predictive_peak: ").append(r.predictivePeak).append('\n');
   if (r.alertsEnabled != null) sb.append("• alerts_enabled: ").append(r.alertsEnabled).append('\n');
+  if (r.autoModeEnabled != null) sb.append("• auto_mode_enabled: ").append(r.autoModeEnabled).append('\n');
   if (r.autoModeLock != null) sb.append("• auto_mode_lock: ").append(r.autoModeLock).append('\n');
+  if (r.expAutoAdvance != null) sb.append("• exp_auto_advance: ").append(r.expAutoAdvance).append('\n');
+  if (r.timeoutTier1Ms != null) sb.append("• timeout_tier1_ms: ").append(r.timeoutTier1Ms).append(" ms\n");
+  if (r.timeoutTier2Ms != null) sb.append("• timeout_tier2_ms: ").append(r.timeoutTier2Ms).append(" ms\n");
   if (r.wifiScanOff != null) sb.append("• wifi_scan_off: ").append(r.wifiScanOff).append('\n');
   if (r.bleScanOff != null) sb.append("• ble_scan_off: ").append(r.bleScanOff).append('\n');
   if (r.mobileDataIdleOff != null) sb.append("• mobile_data_idle_off: ").append(r.mobileDataIdleOff).append('\n');
+  if (r.expiresAtMs != null) {
+   sb.append("• expires_at_ms: ").append(r.expiresAtMs == 0L ? Lang.pick("no expiry (0)","بدون انتهاء (0)") : String.valueOf(r.expiresAtMs)).append('\n');
+  }
   if (!r.appBuckets.isEmpty()) sb.append(Lang.pick("• App recommendations: ","• توصيات تطبيقات: ")).append(r.appBuckets.size()).append('\n');
   if (!r.explanation.isEmpty()) sb.append(Lang.pick("• Explanation: ","• الشرح: ")).append(r.explanation).append('\n');
   if (!r.rejectedFields.isEmpty()) sb.append(Lang.pick("⚠ Ignored: ","⚠ تم تجاهل: ")).append(r.rejectedFields).append('\n');
