@@ -191,7 +191,7 @@ public class Phase3BTest {
   ok(LocalMl.deserializeState(null) == null, "null state rejected");
   ok(LocalMl.deserializeState("") == null, "empty state rejected");
   ok(LocalMl.deserializeState("corrupt-junk") == null, "garbage state rejected");
-  ok(LocalMl.deserializeState(ser.replace("v=2;", "v=99;")) == null, "wrong version rejected");
+  ok(LocalMl.deserializeState(ser.replace("v=3;", "v=99;")) == null, "wrong version rejected");
   ok(LocalMl.deserializeState(ser.replace("ema=", "ema=NaN;x=")) == null, "NaN state rejected");
 
   // Incremental update advances count & rejects duplicates/clock-reversed timestamps
@@ -204,7 +204,8 @@ public class Phase3BTest {
   LocalMl.incrementalUpdate(restored, next);
   ok(restored.processedCount == beforeCnt + 1 && restored.lastProcessedTs == next.timestamp,
    "incrementalUpdate advances processedCount and timestamp");
-  ok(restored.residualCount >= 1, "incrementalUpdate records residual");
+  ok(restored.reconCount >= 1 && restored.reconstructedCount >= 1 && restored.liveCount == 0,
+   "incrementalUpdate without saved forecast records reconstructed shadow error, not live");
  }
 
  private static void testConceptDriftAdaptation() {

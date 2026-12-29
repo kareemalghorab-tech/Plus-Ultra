@@ -13,7 +13,7 @@ import java.util.*;
  */
 class LocalMl {
  static final int DIM = 10;
- static final int STATE_VERSION = 2;
+ static final int STATE_VERSION = 3;
  static final int MIN_SELECTION_TESTS = 10;
  static final int RECALIB_INTERVAL = 20;
  static final int MIN_LIVE_SIGMA_SAMPLES = 8;
@@ -35,12 +35,12 @@ class LocalMl {
   double emaMae = -1;
   double hourlyMae = -1;
 
-  double rmse = -1;             // effective RMSE (live once matured, else offline)
+  double rmse = -1;             // effective RMSE
   double bias = 0.0;            // effective bias mean(pred - actual)
   double residualSigma = -1;    // effective sigma used by BatteryBudget & ForecastEngine
   double coveragePct = -1;      // effective 80% interval coverage %
 
-  // Explicitly separated offline walk-forward metrics
+  // 1) Offline chronological walk-forward metrics (latest window, max 80)
   int offlineTests = 0;
   double offlineMae = -1;
   double offlineRmse = -1;
@@ -48,20 +48,33 @@ class LocalMl {
   double offlineSigma = -1;
   double offlineCoveragePct = -1;
 
-  // Explicitly separated live incremental metrics (updated on every incrementalUpdate)
+  // 2) Live metrics from PRE-ISSUED saved forecasts ONLY (never reconstructed estimates!)
   int liveCount = 0;
   int liveCovHits = 0;
   int liveCovTotal = 0;
-  int knnFallbackCount = 0;
+  int preIssuedSinceOffline = 0;
+  int preIssuedSinceWinnerChange = 0;
   double liveMae = -1;
   double liveRmse = -1;
   double liveBias = 0.0;
   double liveSigma = -1;
   double liveCoveragePct = -1;
 
-  // Recalibration & history identity tracking
+  // 3) Reconstructed (shadow) metrics when no pre-issued forecast was saved (never labeled live!)
+  int reconstructedCount = 0;
+  int knnFallbackCount = 0;
+  double reconMae = -1;
+  double reconRmse = -1;
+  double reconBias = 0.0;
+  double reconSigma = -1;
+  final double[] reconBuf = new double[MAX_RESIDUALS];
+  int reconCount = 0;
+  int reconHead = 0;
+
+  // Recalibration, model-change & history identity tracking
   int samplesSinceRecalib = 0;
   int fullEvalCount = 0;
+  int winnerChangeCount = 0;
   long historySig = 0L;
   int historySize = 0;
   long firstHistoryTs = -1L;
@@ -78,7 +91,8 @@ class LocalMl {
   double knnBias = 0.0;
   double prevRateBias = 0.0;
 
-  int tests = 0;                // offlineTests + liveCount (never frozen during incremental updates)
+  // Strictly non-overlapping evaluated sample count: offlineTests + preIssuedSinceOffline
+  int tests = 0;
   String winner = "baseline";   // "ml", "knn", "hourly", "ema", "recent_mean", "baseline" (prev_rate)
   String bestBaseline = "prev_rate";
   boolean usingFallback = true;
@@ -94,6 +108,7 @@ class LocalMl {
   int recentHead = 0;
   final double[] hourlyAvg = new double[24];
   final int[] hourlyCnt = new int[24];
+  // Rolling ring of PRE-ISSUED saved forecast residuals ONLY (preserved across recalibrations & restart)
   final double[] residualBuf = new double[MAX_RESIDUALS];
   int residualCount = 0;
   int residualHead = 0;
@@ -140,26 +155,38 @@ class LocalMl {
    if (residualCount < MAX_RESIDUALS) residualCount++;
   }
 
-  double rollingResidualRmse() {
-   if (residualCount <= 0) return -1.0;
+  void pushRecon(double err) {
+   if (!Double.isFinite(err)) return;
+   reconBuf[reconHead] = err;
+   reconHead = (reconHead + 1) % MAX_RESIDUALS;
+   if (reconCount < MAX_RESIDUALS) reconCount++;
+  }
+
+  private static double bufRmse(double[] buf, int count) {
+   if (count <= 0) return -1.0;
    double sq = 0.0;
-   for (int i = 0; i < residualCount; i++) sq += residualBuf[i] * residualBuf[i];
-   return Math.sqrt(sq / residualCount);
+   for (int i = 0; i < count; i++) sq += buf[i] * buf[i];
+   return Math.sqrt(sq / count);
+  }
+  private static double bufMae(double[] buf, int count) {
+   if (count <= 0) return -1.0;
+   double s = 0.0;
+   for (int i = 0; i < count; i++) s += Math.abs(buf[i]);
+   return s / count;
+  }
+  private static double bufBias(double[] buf, int count) {
+   if (count <= 0) return 0.0;
+   double s = 0.0;
+   for (int i = 0; i < count; i++) s += buf[i];
+   return s / count;
   }
 
-  double rollingResidualMae() {
-   if (residualCount <= 0) return -1.0;
-   double s = 0.0;
-   for (int i = 0; i < residualCount; i++) s += Math.abs(residualBuf[i]);
-   return s / residualCount;
-  }
-
-  double rollingResidualBias() {
-   if (residualCount <= 0) return 0.0;
-   double s = 0.0;
-   for (int i = 0; i < residualCount; i++) s += residualBuf[i];
-   return s / residualCount;
-  }
+  double rollingResidualRmse() { return bufRmse(residualBuf, residualCount); }
+  double rollingResidualMae() { return bufMae(residualBuf, residualCount); }
+  double rollingResidualBias() { return bufBias(residualBuf, residualCount); }
+  double rollingReconRmse() { return bufRmse(reconBuf, reconCount); }
+  double rollingReconMae() { return bufMae(reconBuf, reconCount); }
+  double rollingReconBias() { return bufBias(reconBuf, reconCount); }
  }
 
  /** Lightweight deterministic FNV-1a 64-bit fingerprint over exact ordered history. */
@@ -487,15 +514,15 @@ class LocalMl {
  static boolean shouldRecalibrate(ModelState st) {
   if (st == null) return false;
   if (st.samplesSinceRecalib >= RECALIB_INTERVAL) return true;
-  return st.liveCount >= MIN_LIVE_SIGMA_SAMPLES
-   && st.samplesSinceRecalib >= MIN_LIVE_SIGMA_SAMPLES
-   && st.offlineSigma > 0.0
-   && st.liveSigma > st.offlineSigma * 1.5;
+  if (st.samplesSinceRecalib < MIN_LIVE_SIGMA_SAMPLES || st.offlineSigma <= 0.0) return false;
+  boolean liveDrift = st.liveCount >= MIN_LIVE_SIGMA_SAMPLES && st.liveSigma > st.offlineSigma * 1.5;
+  boolean reconDrift = st.reconstructedCount >= MIN_LIVE_SIGMA_SAMPLES && st.reconSigma > st.offlineSigma * 1.5;
+  return liveDrift || reconDrift;
  }
 
  /**
   * Bounded O(1) incremental update without history (if winner is knn, honestly records
-  * fallback count and scores the causal baseline prediction actually used).
+  * fallback count and tracks the error as reconstructed, never live).
   */
  static void incrementalUpdate(ModelState st, Model.Point p) {
   incrementalUpdate(st, null, p, -1.0);
@@ -503,22 +530,25 @@ class LocalMl {
 
  /**
   * Incremental update with real prior history so kNN predicts accurately when it is the winner.
+  * Without a pre-issued saved forecast, errors go into reconstructed (shadow) tracking only.
   */
  static void incrementalUpdate(ModelState st, List<Model.Point> priorHistory, Model.Point p) {
   incrementalUpdate(st, priorHistory, p, -1.0);
  }
 
  /**
-  * Incremental update scoring the exact pre-issued causal forecast (when >= 0) or
-  * computing the causal prediction using priorHistory (including real kNN when winner="knn").
-  * Updates live metrics and effective residualSigma on every step so calibration never freezes.
+  * Incremental update strictly separating:
+  *  - Pre-issued saved forecasts (preIssuedPred >= 0) -> live* metrics & residualBuf
+  *  - Reconstructed shadow estimates (preIssuedPred < 0) -> recon* metrics & reconBuf (NEVER labeled live!)
+  * Updates effective residualSigma continuously with zero overlap double counting.
   */
  static void incrementalUpdate(ModelState st, List<Model.Point> priorHistory, Model.Point p, double preIssuedPred) {
   if (st == null || p == null || !p.isValidSample()) return;
   if (p.timestamp > 0 && st.lastProcessedTs > 0 && p.timestamp <= st.lastProcessedTs) return; // skip duplicate/clock-reversed
 
+  boolean isPreIssued = Double.isFinite(preIssuedPred) && preIssuedPred >= 0.0;
   double pred;
-  if (Double.isFinite(preIssuedPred) && preIssuedPred >= 0.0) {
+  if (isPreIssued) {
    pred = preIssuedPred;
   } else {
    if ("knn".equals(st.winner) && (priorHistory == null || priorHistory.isEmpty())) {
@@ -527,37 +557,65 @@ class LocalMl {
    pred = predictCausal(st, priorHistory, p);
   }
 
+  st.samplesSinceRecalib++;
   if (Double.isFinite(pred) && pred >= 0.0) {
    double err = pred - p.rate;
-   // Check coverage strictly against prior sigma BEFORE pushing the new residual.
-   if (Double.isFinite(st.residualSigma) && st.residualSigma >= 0.0) {
-    st.liveCovTotal++;
-    if (Math.abs(err) <= Z_80 * Math.max(0.25, st.residualSigma)) st.liveCovHits++;
-   }
-   st.pushResidual(err);
-   st.liveCount++;
-   st.samplesSinceRecalib++;
-   st.liveMae = st.rollingResidualMae();
-   st.liveRmse = st.rollingResidualRmse();
-   st.liveBias = st.rollingResidualBias();
-   st.liveSigma = st.liveRmse;
-   st.liveCoveragePct = st.liveCovTotal >= 5 ? (st.liveCovHits * 100.0) / st.liveCovTotal : -1.0;
+   if (isPreIssued) {
+    // Check 80% coverage strictly against prior sigma BEFORE pushing the new residual.
+    if (Double.isFinite(st.residualSigma) && st.residualSigma >= 0.0) {
+     st.liveCovTotal++;
+     if (Math.abs(err) <= Z_80 * Math.max(0.25, st.residualSigma)) st.liveCovHits++;
+    }
+    st.pushResidual(err);
+    st.liveCount++;
+    st.preIssuedSinceOffline++;
+    st.preIssuedSinceWinnerChange++;
+    st.liveMae = st.rollingResidualMae();
+    st.liveRmse = st.rollingResidualRmse();
+    st.liveBias = st.rollingResidualBias();
+    st.liveSigma = st.liveRmse;
+    st.liveCoveragePct = st.liveCovTotal >= 5 ? (st.liveCovHits * 100.0) / st.liveCovTotal : -1.0;
 
-   // Keep effective tests & residualSigma live and drift-responsive (never frozen!).
-   st.tests = st.offlineTests + st.liveCount;
-   if (st.liveCount >= MIN_LIVE_SIGMA_SAMPLES && st.liveSigma >= 0.0) {
-    st.residualSigma = st.liveSigma;
-    st.rmse = st.liveRmse;
-    st.bias = st.liveBias;
-    if (st.liveCoveragePct >= 0.0) st.coveragePct = st.liveCoveragePct;
-   } else if (st.offlineSigma >= 0.0 && st.liveSigma >= 0.0 && st.tests > 0) {
-    st.residualSigma = (st.offlineTests * st.offlineSigma + st.liveCount * st.liveSigma) / st.tests;
-    st.rmse = (st.offlineTests * Math.max(0.0, st.offlineRmse) + st.liveCount * st.liveRmse) / st.tests;
-    st.bias = (st.offlineTests * st.offlineBias + st.liveCount * st.liveBias) / st.tests;
-   } else if (st.liveSigma >= 0.0) {
-    st.residualSigma = st.liveSigma;
-    st.rmse = st.liveRmse;
-    st.bias = st.liveBias;
+    // Non-overlapping confidence count: offline window + new pre-issued live forecasts since offline eval
+    st.tests = st.offlineTests + st.preIssuedSinceOffline;
+    if (st.residualCount >= MIN_LIVE_SIGMA_SAMPLES && st.liveSigma >= 0.0) {
+     st.residualSigma = st.liveSigma;
+     st.rmse = st.liveRmse;
+     st.bias = st.liveBias;
+     if (st.liveCoveragePct >= 0.0) st.coveragePct = st.liveCoveragePct;
+    } else if (st.offlineSigma >= 0.0 && st.liveSigma >= 0.0 && st.tests > 0) {
+     st.residualSigma = (st.offlineTests * st.offlineSigma + st.residualCount * st.liveSigma)
+      / (st.offlineTests + st.residualCount);
+     st.rmse = (st.offlineTests * Math.max(0.0, st.offlineRmse) + st.residualCount * st.liveRmse)
+      / (st.offlineTests + st.residualCount);
+     st.bias = (st.offlineTests * st.offlineBias + st.residualCount * st.liveBias)
+      / (st.offlineTests + st.residualCount);
+    } else if (st.liveSigma >= 0.0) {
+     st.residualSigma = st.liveSigma;
+     st.rmse = st.liveRmse;
+     st.bias = st.liveBias;
+    }
+   } else {
+    // Reconstructed (shadow) estimate: NEVER increment liveCount, liveCov*, or tests!
+    st.pushRecon(err);
+    st.reconstructedCount++;
+    st.reconMae = st.rollingReconMae();
+    st.reconRmse = st.rollingReconRmse();
+    st.reconBias = st.rollingReconBias();
+    st.reconSigma = st.reconRmse;
+    // Update effective spread only when no pre-issued live errors are active yet.
+    if (st.residualCount == 0 && st.reconSigma >= 0.0) {
+     if (st.reconCount >= MIN_LIVE_SIGMA_SAMPLES) {
+      st.residualSigma = st.reconSigma;
+      st.rmse = st.reconRmse;
+      st.bias = st.reconBias;
+     } else if (st.offlineSigma >= 0.0 && (st.offlineTests + st.reconCount) > 0) {
+      st.residualSigma = (st.offlineTests * st.offlineSigma + st.reconCount * st.reconSigma)
+       / (st.offlineTests + st.reconCount);
+     } else {
+      st.residualSigma = st.reconSigma;
+     }
+    }
    }
   }
 
@@ -575,40 +633,86 @@ class LocalMl {
  /**
   * Production incremental path: runs O(1) incrementalUpdate with real priorHistory,
   * and triggers bounded periodic chronological recalibration & model reselection only when due.
-  * Keeps historyIdentity synchronized with postHistory (including capped 2000-row tables).
+  * Preserves error ring buffers and calibration continuity across recalibrations and model changes!
+  * Avoids double-counting overlapping windows in tests.
   */
  static ModelState advanceWithHistory(ModelState st, List<Model.Point> priorHistory,
                                       Model.Point newPoint, List<Model.Point> postHistory,
                                       double preIssuedPred) {
   if (st == null) {
-   ModelState rebuilt = evaluateAll(postHistory);
-   return rebuilt;
+   return evaluateAll(postHistory);
   }
   incrementalUpdate(st, priorHistory, newPoint, preIssuedPred);
   if (shouldRecalibrate(st) && postHistory != null && postHistory.size() >= Model.MIN_SAMPLES + 2) {
-   int prevFull = st.fullEvalCount;
-   int prevFb = st.knnFallbackCount;
-   int prevLiveCount = st.liveCount;
-   int prevLiveHits = st.liveCovHits;
-   int prevLiveTot = st.liveCovTotal;
-   double prevLiveMae = st.liveMae;
-   double prevLiveRmse = st.liveRmse;
-   double prevLiveBias = st.liveBias;
-   double prevLiveSigma = st.liveSigma;
-   double prevLiveCov = st.liveCoveragePct;
+   String prevWinner = st.winner;
    ModelState recalib = evaluateAll(postHistory);
-   recalib.fullEvalCount = prevFull + 1;
-   recalib.knnFallbackCount = prevFb;
-   // Preserve cumulative live tracking across recalibrations so UI distinguishes offline vs live honestly.
-   recalib.liveCount = prevLiveCount;
-   recalib.liveCovHits = prevLiveHits;
-   recalib.liveCovTotal = prevLiveTot;
-   recalib.liveMae = prevLiveMae;
-   recalib.liveRmse = prevLiveRmse;
-   recalib.liveBias = prevLiveBias;
-   recalib.liveSigma = prevLiveSigma;
-   recalib.liveCoveragePct = prevLiveCov;
+   boolean modelChanged = !recalib.winner.equals(prevWinner);
+
+   recalib.fullEvalCount = st.fullEvalCount + 1;
+   recalib.winnerChangeCount = st.winnerChangeCount + (modelChanged ? 1 : 0);
+   recalib.knnFallbackCount = st.knnFallbackCount;
    recalib.samplesSinceRecalib = 0;
+
+   // ALWAYS preserve pre-issued saved forecast residual ring & cumulative live counters.
+   System.arraycopy(st.residualBuf, 0, recalib.residualBuf, 0, MAX_RESIDUALS);
+   recalib.residualCount = st.residualCount;
+   recalib.residualHead = st.residualHead;
+   recalib.liveCount = st.liveCount;
+   recalib.liveCovHits = st.liveCovHits;
+   recalib.liveCovTotal = st.liveCovTotal;
+   recalib.liveMae = st.liveMae;
+   recalib.liveRmse = st.liveRmse;
+   recalib.liveBias = st.liveBias;
+   recalib.liveSigma = st.liveSigma;
+   recalib.liveCoveragePct = st.liveCoveragePct;
+
+   // Overlap prevention: postHistory now includes all observations up to newPoint inside offlineTests.
+   recalib.preIssuedSinceOffline = 0;
+   recalib.tests = recalib.offlineTests;
+
+   if (modelChanged) {
+    // New model starts a fresh shadow reconstruction ring; pre-issued history stays intact.
+    recalib.preIssuedSinceWinnerChange = 0;
+    recalib.reconCount = 0;
+    recalib.reconHead = 0;
+    recalib.reconstructedCount = st.reconstructedCount;
+    // Conservative sigma on winner change: never drop below active pre-issued error or offline sigma.
+    if (recalib.residualCount >= 1 && recalib.liveSigma >= 0.0) {
+     recalib.residualSigma = Math.max(recalib.offlineSigma, recalib.liveSigma);
+     recalib.rmse = Math.max(Math.max(0.0, recalib.offlineRmse), recalib.liveRmse);
+     recalib.bias = recalib.liveBias;
+     if (recalib.liveCoveragePct >= 0.0) recalib.coveragePct = recalib.liveCoveragePct;
+    }
+   } else {
+    // Same model winner: preserve full continuity of BOTH pre-issued AND reconstructed rings!
+    recalib.preIssuedSinceWinnerChange = st.preIssuedSinceWinnerChange;
+    System.arraycopy(st.reconBuf, 0, recalib.reconBuf, 0, MAX_RESIDUALS);
+    recalib.reconCount = st.reconCount;
+    recalib.reconHead = st.reconHead;
+    recalib.reconstructedCount = st.reconstructedCount;
+    recalib.reconMae = st.reconMae;
+    recalib.reconRmse = st.reconRmse;
+    recalib.reconBias = st.reconBias;
+    recalib.reconSigma = st.reconSigma;
+
+    if (recalib.residualCount >= MIN_LIVE_SIGMA_SAMPLES && recalib.liveSigma >= 0.0) {
+     recalib.residualSigma = recalib.liveSigma;
+     recalib.rmse = recalib.liveRmse;
+     recalib.bias = recalib.liveBias;
+     if (recalib.liveCoveragePct >= 0.0) recalib.coveragePct = recalib.liveCoveragePct;
+    } else if (recalib.residualCount >= 1 && recalib.offlineSigma >= 0.0 && recalib.liveSigma >= 0.0) {
+     recalib.residualSigma = (recalib.offlineTests * recalib.offlineSigma + recalib.residualCount * recalib.liveSigma)
+      / (recalib.offlineTests + recalib.residualCount);
+     recalib.rmse = (recalib.offlineTests * Math.max(0.0, recalib.offlineRmse) + recalib.residualCount * recalib.liveRmse)
+      / (recalib.offlineTests + recalib.residualCount);
+     recalib.bias = (recalib.offlineTests * recalib.offlineBias + recalib.residualCount * recalib.liveBias)
+      / (recalib.offlineTests + recalib.residualCount);
+    } else if (recalib.residualCount == 0 && recalib.reconCount >= MIN_LIVE_SIGMA_SAMPLES && recalib.reconSigma >= 0.0) {
+     recalib.residualSigma = recalib.reconSigma;
+     recalib.rmse = recalib.reconRmse;
+     recalib.bias = recalib.reconBias;
+    }
+   }
    return recalib;
   }
   st.recordHistoryIdentity(postHistory);
@@ -652,10 +756,10 @@ class LocalMl {
   return Lang.pick("Previous-rate baseline", "مرجع المعدل السابق");
  }
 
- /** Versioned, compact, pure-Java serialization for SharedPreferences persistence (v2). */
+ /** Versioned, compact, pure-Java serialization for SharedPreferences persistence (v3). */
  static String serializeState(ModelState st) {
   if (st == null) return "";
-  StringBuilder sb = new StringBuilder(768);
+  StringBuilder sb = new StringBuilder(1024);
   sb.append("v=").append(STATE_VERSION)
     .append(";win=").append(safeToken(st.winner))
     .append(";bb=").append(safeToken(st.bestBaseline))
@@ -670,14 +774,22 @@ class LocalMl {
     .append(";lc=").append(st.liveCount)
     .append(";lch=").append(st.liveCovHits)
     .append(";lct=").append(st.liveCovTotal)
-    .append(";kfb=").append(st.knnFallbackCount)
+    .append(";pso=").append(st.preIssuedSinceOffline)
+    .append(";psw=").append(st.preIssuedSinceWinnerChange)
     .append(";lmae=").append(fmtNum(st.liveMae))
     .append(";lrmse=").append(fmtNum(st.liveRmse))
     .append(";lbias=").append(fmtNum(st.liveBias))
     .append(";lsig=").append(fmtNum(st.liveSigma))
     .append(";lcov=").append(fmtNum(st.liveCoveragePct))
+    .append(";rnc=").append(st.reconstructedCount)
+    .append(";kfb=").append(st.knnFallbackCount)
+    .append(";rnmae=").append(fmtNum(st.reconMae))
+    .append(";rnrmse=").append(fmtNum(st.reconRmse))
+    .append(";rnbias=").append(fmtNum(st.reconBias))
+    .append(";rnsig=").append(fmtNum(st.reconSigma))
     .append(";ssr=").append(st.samplesSinceRecalib)
     .append(";fec=").append(st.fullEvalCount)
+    .append(";wcc=").append(st.winnerChangeCount)
     .append(";hs=").append(st.historySig)
     .append(";hsz=").append(st.historySize)
     .append(";hf=").append(st.firstHistoryTs)
@@ -703,7 +815,10 @@ class LocalMl {
     .append(";hc=").append(joinInts(st.hourlyCnt))
     .append(";resc=").append(st.residualCount)
     .append(";resh=").append(st.residualHead)
-    .append(";resb=").append(joinDoubles(st.residualBuf));
+    .append(";resb=").append(joinDoubles(st.residualBuf))
+    .append(";rnbc=").append(st.reconCount)
+    .append(";rnbh=").append(st.reconHead)
+    .append(";rnb=").append(joinDoubles(st.reconBuf));
   return sb.toString();
  }
 
@@ -734,14 +849,22 @@ class LocalMl {
    st.liveCount = parseIntBounded(kv.get("lc"), 0, 1000000);
    st.liveCovHits = parseIntBounded(kv.get("lch"), 0, 1000000);
    st.liveCovTotal = parseIntBounded(kv.get("lct"), 0, 1000000);
-   st.knnFallbackCount = parseIntBounded(kv.get("kfb"), 0, 1000000);
+   st.preIssuedSinceOffline = parseIntBounded(kv.get("pso"), 0, 1000000);
+   st.preIssuedSinceWinnerChange = parseIntBounded(kv.get("psw"), 0, 1000000);
    st.liveMae = parseDoubleFinite(kv.get("lmae"));
    st.liveRmse = parseDoubleFinite(kv.get("lrmse"));
    st.liveBias = parseDoubleFinite(kv.get("lbias"));
    st.liveSigma = parseDoubleFinite(kv.get("lsig"));
    st.liveCoveragePct = parseDoubleFinite(kv.get("lcov"));
+   st.reconstructedCount = parseIntBounded(kv.get("rnc"), 0, 1000000);
+   st.knnFallbackCount = parseIntBounded(kv.get("kfb"), 0, 1000000);
+   st.reconMae = parseDoubleFinite(kv.get("rnmae"));
+   st.reconRmse = parseDoubleFinite(kv.get("rnrmse"));
+   st.reconBias = parseDoubleFinite(kv.get("rnbias"));
+   st.reconSigma = parseDoubleFinite(kv.get("rnsig"));
    st.samplesSinceRecalib = parseIntBounded(kv.get("ssr"), 0, 1000000);
    st.fullEvalCount = parseIntBounded(kv.get("fec"), 0, 1000000);
+   st.winnerChangeCount = parseIntBounded(kv.get("wcc"), 0, 1000000);
    st.historySig = Long.parseLong(kv.get("hs"));
    st.historySize = parseIntBounded(kv.get("hsz"), 0, 1000000);
    st.firstHistoryTs = Long.parseLong(kv.get("hf"));
@@ -768,6 +891,9 @@ class LocalMl {
    st.residualCount = parseIntBounded(kv.get("resc"), 0, MAX_RESIDUALS);
    st.residualHead = parseIntBounded(kv.get("resh"), 0, MAX_RESIDUALS - 1);
    if (!readDoubles(kv.get("resb"), st.residualBuf, -Model.MAX_RATE, Model.MAX_RATE)) return null;
+   st.reconCount = parseIntBounded(kv.get("rnbc"), 0, MAX_RESIDUALS);
+   st.reconHead = parseIntBounded(kv.get("rnbh"), 0, MAX_RESIDUALS - 1);
+   if (!readDoubles(kv.get("rnb"), st.reconBuf, -Model.MAX_RATE, Model.MAX_RATE)) return null;
    return st;
   } catch (Exception ignored) {
    return null;

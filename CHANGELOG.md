@@ -81,6 +81,12 @@
 - **Insert ordering & history checks ([`Store.java`](Store.java), [`Main.java`](Main.java)):** `Store.insert()` returns `boolean`; `Main.sample()` obtains pre-insert state before insert and publishes post-insert revision only on success (handling capped 2,000-row rollover); `getCachedMlState()` checks `matchesHistory()`; Analytics UI distinguishes offline vs live metrics.
 - **Tests ([`Phase3B1Test.java`](Phase3B1Test.java)):** Added reviewer 140-point reproduction, fallback, pre-issued scoring, drift recalibration, equal-count replacement, capped rollover, and bounded `fullEvalCount` tests.
 
+### Phase 3B.2 — Recalibration Ring Continuity & Metric Separation (`feat/phase3b-personalized-learning`, PR #4)
+
+- **Continuous error rings & winner changes ([`LocalMl.java`](LocalMl.java)):** Bumped `STATE_VERSION = 3`; preserved `residualBuf` (pre-issued) and `reconBuf` (reconstructed shadow, same winner) across recalibration & restart; strictly separated offline, live pre-issued, and reconstructed shadow metrics (never calling reconstructed estimates live); prevented overlap double-counting (`tests = offlineTests + preIssuedSinceOffline`); tracked `winnerChangeCount` and kept sigma conservative across model switches.
+- **Confidence & UI ([`Main.java`](Main.java)):** Passed non-overlapping `offlineTests` to `ConfidenceEngine` and displayed Offline, Live pre-issued, and Reconstructed shadow (not live) metrics separately.
+- **Tests ([`Phase3B1Test.java`](Phase3B1Test.java), [`Phase3BTest.java`](Phase3BTest.java)):** Added exact 141-row `advanceWithHistory(..., 2.0)` continuity checks against independent rolling RMSE across recalibrations & restart, shadow continuity without saved forecasts, and model-switch preservation.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.

@@ -3001,7 +3001,7 @@ public class Main extends Activity {
   WakelockEngine.Report wlRep = WakelockEngine.analyze(bs);
   IdleAnalyzer.IdleReport idRep = IdleAnalyzer.analyze(bs, wlRep.totalWakeups);
   ChargeTracker.HealthSummary chSumTmp = ChargeTracker.summarize(renderCharges);
-  int mlTestsCount = renderMlState != null ? renderMlState.tests : 0;
+  int mlTestsCount = renderMlState != null ? renderMlState.offlineTests : 0;
   ForecastEngine.LiveStats fcLive = renderForecastLog != null ? renderForecastLog.stats() : new ForecastEngine.LiveStats(0, -1, -1, 0, 0, -1);
   ConfidenceEngine.Matrix cm = ConfidenceEngine.evaluateWithForecast(pSum, bs, chSumTmp.validSessions, mlTestsCount, ExperimentStore.loadAll(this).size(), Math.min(rows.size() / 2, 10), fcLive.coverage80Pct, fcLive.calibratedCount);
   LinearLayout cfCard = card(content, CARD_BG, 14, 12, 10);
@@ -3148,10 +3148,10 @@ public class Main extends Activity {
   LinearLayout mlCard = card(content, CARD_BG, 14, 12, 10);
   mlCard.addView(text(Lang.pick("Local AI & Horizon Forecasts","الذكاء المحلي وتوقعات المدى"), 15, TEAL, true, Gravity.START));
   StringBuilder mlb = new StringBuilder();
-  if (mlSt.offlineTests > 0 || mlSt.liveCount > 0) {
+  if (mlSt.offlineTests > 0 || mlSt.liveCount > 0 || mlSt.reconstructedCount > 0) {
    String winLbl = LocalMl.winnerLabel(mlSt.winner) + (mlSt.usingFallback ? Lang.pick(" (fallback)"," (مرجع احتياطي)") : " ✓");
    mlb.append(Lang.pick("Active model: ","النموذج النشط: ")).append(winLbl)
-      .append(String.format(Locale.US, Lang.pick(" [recalibs: %d]"," [إعادة معايرة: %d]"), mlSt.fullEvalCount));
+      .append(String.format(Locale.US, Lang.pick(" [recalibs: %d, switches: %d]"," [معايرة: %d، تبديل: %d]"), mlSt.fullEvalCount, mlSt.winnerChangeCount));
    if (mlSt.offlineTests > 0) {
     mlb.append(String.format(Locale.US,
      Lang.pick("\n• Offline (%d): MAE %.2f | RMSE %.2f | σ %.2f","\n• بدون اتصال (%d): MAE %.2f | RMSE %.2f | σ %.2f"),
@@ -3162,11 +3162,16 @@ public class Main extends Activity {
    }
    if (mlSt.liveCount > 0) {
     mlb.append(String.format(Locale.US,
-     Lang.pick("\n• Live incr. (%d): MAE %.2f | σ %.2f | Bias %+.2f","\n• حي تدريجي (%d): MAE %.2f | σ %.2f | انحياز %+.2f"),
+     Lang.pick("\n• Live pre-issued (%d): MAE %.2f | σ %.2f | Bias %+.2f","\n• حي مسبق (%d): MAE %.2f | σ %.2f | انحياز %+.2f"),
      mlSt.liveCount, mlSt.liveMae, mlSt.liveSigma, mlSt.liveBias));
     if (mlSt.liveCoveragePct >= 0) {
      mlb.append(String.format(Locale.US, Lang.pick(" | cov %.0f%%"," | تغطية %.0f%%"), mlSt.liveCoveragePct));
     }
+   }
+   if (mlSt.reconstructedCount > 0) {
+    mlb.append(String.format(Locale.US,
+     Lang.pick("\n• Reconstructed shadow (%d, not live): MAE %.2f | σ %.2f","\n• مُعاد بناؤه (%d، غير حي): MAE %.2f | σ %.2f"),
+     mlSt.reconstructedCount, mlSt.reconMae, mlSt.reconSigma));
    }
    mlb.append(String.format(Locale.US, "\n• ML %.2f | kNN %.2f | Hr %.2f | EMA %.2f | Mean %.2f | Prev %.2f",
     mlSt.mae, mlSt.knnMae, mlSt.hourlyMae, mlSt.emaMae, mlSt.recentMeanMae, mlSt.baseMae));
