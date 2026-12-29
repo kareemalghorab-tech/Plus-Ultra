@@ -225,6 +225,12 @@ final class EvidenceValidator {
   synchronized BatteryStatsParser.Report displayStats() { return displayStats; }
   synchronized String lastStatusCode() { return lastStatusCode; }
   synchronized String lastRejectionCode() { return lastRejectionCode; }
+  synchronized long lastDeltaEndWallMs() { return decisionDeltaEndWallMs; }
+  synchronized String currentEpoch() { return decisionBaseline != null && decisionBaseline.epoch != null ? decisionBaseline.epoch : ""; }
+  synchronized boolean isChargingBoundary() {
+   return "charging_started".equals(lastStatusCode) || "charging_stopped".equals(lastStatusCode)
+    || "charge_burst".equals(lastStatusCode) || "epoch_changed".equals(lastStatusCode);
+  }
   synchronized boolean hasDecisionDiff() { return decisionDiff != null && !decisionDiff.resetDetected && decisionDiff.epochVerified; }
   synchronized String statusText() { return reasonText(lastStatusCode); }
 

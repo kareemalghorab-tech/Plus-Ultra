@@ -1,8 +1,8 @@
 # Known Issues & Technical Limitations — Plus Ultra
 
 > **Audited revision:** `main` @ `249962d` (Plus Ultra `3.2`, `versionCode 16`, `minSdkVersion 31`, `targetSdkVersion 35`).  
-> **Merged into `develop`:** PR #1 (`c082b16`, Phase 1–1.2), PR #2 (`b5136f4`, Phase 2–2.1), PR #3 (`f529911`, Phase 3A–3A.2), and PR #4 (`98df881`, Phase 3B–3B.2: `ML-01/04/05/08`, `PERF-06`, `ForecastEngine`, continuous `STATE_VERSION = 3` rings).  
-> **Active PR branch (`feat/phase3c-drain-anomalies` → `develop`):** Phase 3C + 3C.1 adds informational-only personalized drain anomaly detection ([`DrainAnomalyEngine.java`](DrainAnomalyEngine.java)) integrated with `LocalMl`, `ScreenOffOptimizer` (`allowApply = false`), and EN/AR RTL Analytics, plus explicit estimated-band labels in `ForecastEngine`/`BatteryBudget`. Phase 3C.1 isolates `classifySignal()` to the active radio with strict `BatteryInfo` range checks, prevents `unknown`-signal `exact`/`high` claims, and fixes first-incident UI cooldown self-suppression. No new automatic actions, package blame, polling, or wakeups. Wakelock-only attribution (`0.35`) remains documented for Phase 3D without lowering `MIN_AUTO_ATTRIBUTION` (`0.60`). See [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md). Stages 3D–3E await review.  
+> **Merged into `develop`:** PR #1 (`c082b16`, Phase 1–1.2), PR #2 (`b5136f4`, Phase 2–2.1), PR #3 (`f529911`, Phase 3A–3A.2), PR #4 (`98df881`, Phase 3B–3B.2), and PR #5 (`ec8be08`, Phase 3C–3C.1).  
+> **Active PR branch (`feat/phase3d-app-control` → `develop`):** Phase 3D adds graduated L0–L3 app control ([`AppControlEngine.java`](AppControlEngine.java)), fixes **`BUG-12`** and **`ML-07`**, enforces `bypassCache = true` fresh standby-bucket reads before/after writes & rollbacks, serialized pre-write ownership persistence, crash recovery, manual-override safety, runtime/category protections, `AutopilotEngine` L2 vs L3 separation, and EN/AR preview/stop/undo/rootless guidance. `MIN_AUTO_ATTRIBUTION` stays `0.60` (wakelock-only `0.35` remains L1). Stage 3E awaits review.  
 > Issue IDs are stable references for [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) and PRs into `develop`.
 
 ---

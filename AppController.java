@@ -1,16 +1,36 @@
 package eg.kareem.pulse;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.admin.DevicePolicyManager;
 import android.content.*;
-import android.net.Uri;
+import android.content.pm.*;
+import android.media.AudioManager;
+import android.net.*;
 import android.provider.Settings;
+import android.provider.Telephony;
+import android.telecom.TelecomManager;
+import android.view.accessibility.AccessibilityManager;
 import java.util.*;
 
 /**
- * Safe per-app background control backed by Native Shizuku when available,
- * with a hard SmartWhitelist guard and exact previous-bucket restoration.
+ * Safe per-app background control backed by Native Shizuku when available.
+ * Phase 3D guarantees:
+ * - Bypasses CommandCache (60s bucket cache) BEFORE and AFTER every write and rollback.
+ * - Serializes all standby-bucket mutations under a single lock.
+ * - Persists ownership synchronously (checked commit()) BEFORE every write and rollback.
+ * - Recovers pending/interrupted writes and rollbacks safely after process death.
+ * - Never overrides manual user bucket changes.
+ * - Protects core system, active call/media/navigation/foreground, accessibility, VPN,
+ *   default keyboard/launcher, device admin, messaging, banking, health, and user whitelist.
+ * - Fixes BUG-12 policy/whitelist synchronization across all 7 AppPolicy states.
  */
 class AppController {
  private static final String WL_PREFS = "whitelist";
+ private static final String POL_PREFS = "app_policies";
+ private static final String AUTH_PREFS = "app_control_auth";
+ private static final String OWN_PREFS = "app_control_ownership";
+ private static final int MAX_REPEAT_EPOCHS = 10;
+ private static final Object MUTATION_LOCK = new Object();
 
  static Set<String> getUserAddedWhitelist(Context c) {
   return new HashSet<>(c.getSharedPreferences(WL_PREFS, 0).getStringSet("added", Collections.emptySet()));
@@ -50,8 +70,6 @@ class AppController {
    .apply();
  }
 
- private static final String POL_PREFS = "app_policies";
-
  static Map<String, String> getAllPolicies(Context c) {
   Map<String, String> out = new LinkedHashMap<>();
   for (Map.Entry<String, ?> e : c.getSharedPreferences(POL_PREFS, 0).getAll().entrySet()) {
@@ -66,12 +84,36 @@ class AppController {
   return AppPolicy.effectivePolicy(pkg, getAllPolicies(c), getUserAddedWhitelist(c), getUserRemovedWhitelist(c));
  }
 
+ /** Pure helper for BUG-12 policy-to-legacy-whitelist sync (directly unit-testable). */
+ static void syncPolicyWhitelist(Set<String> added, Set<String> removed, String pkg, String policy) {
+  if (pkg == null || pkg.isEmpty() || !AppPolicy.isValidPolicy(policy)) return;
+  if (AppPolicy.PROTECTED.equals(policy)) {
+   added.add(pkg);
+   removed.remove(pkg);
+  } else {
+   // Switching from PROTECTED to ANY non-protected policy must clear legacy whitelist/added.
+   added.remove(pkg);
+   if (AppPolicy.AUTO_MANAGED.equals(policy) || AppPolicy.RESTRICTED.equals(policy)) {
+    removed.add(pkg);
+   }
+  }
+ }
+
  static void setPolicy(Context c, String pkg, String policy) {
   if (pkg == null || pkg.isEmpty() || !AppPolicy.isValidPolicy(policy)) return;
   if (AppPolicy.isCoreSystemProtected(pkg)) return;
   c.getSharedPreferences(POL_PREFS, 0).edit().putString(pkg, policy).apply();
-  if (AppPolicy.PROTECTED.equals(policy)) setUserProtected(c, pkg, true);
-  else if (AppPolicy.AUTO_MANAGED.equals(policy) || AppPolicy.RESTRICTED.equals(policy)) setUserProtected(c, pkg, false);
+  // BUG-12 fix: keep legacy whitelist in sync for all non-PROTECTED transitions.
+  SharedPreferences wl = c.getSharedPreferences(WL_PREFS, 0);
+  Set<String> added = getUserAddedWhitelist(c);
+  Set<String> removed = getUserRemovedWhitelist(c);
+  syncPolicyWhitelist(added, removed, pkg, policy);
+  wl.edit().putStringSet("added", added).putStringSet("removed", removed).apply();
+  // Revoke any prior L2/L3 authorizations when user moves app to a non-restrictable policy.
+  if (!AppPolicy.canAutoRestrict(pkg, getAllPolicies(c), added, removed)) {
+   setL2Authorized(c, pkg, -1, false);
+   setL3OptIn(c, pkg, -1, false);
+  }
  }
 
  static void replacePolicies(Context c, Map<String, String> map) {
@@ -84,8 +126,61 @@ class AppController {
   ed.apply();
  }
 
+ // --- Per-app durable authorization & repeated verified evidence (UID-bound) ---
+
+ static boolean setL2Authorized(Context c, String pkg, int uid, boolean authorized) {
+  if (!isSafePackageName(pkg)) return false;
+  SharedPreferences.Editor ed = c.getSharedPreferences(AUTH_PREFS, 0).edit();
+  if (authorized) {
+   if (uid < 10000 || uid >= 99000) return false;
+   ed.putBoolean("l2_auth:" + pkg, true).putInt("l2_uid:" + pkg, uid);
+  } else {
+   ed.remove("l2_auth:" + pkg).remove("l2_uid:" + pkg);
+   // Revoking L2 also revokes L3 for safety.
+   ed.remove("l3_opt_in:" + pkg).remove("l3_uid:" + pkg);
+  }
+  return ed.commit();
+ }
+
+ static boolean setL3OptIn(Context c, String pkg, int uid, boolean optIn) {
+  if (!isSafePackageName(pkg)) return false;
+  SharedPreferences.Editor ed = c.getSharedPreferences(AUTH_PREFS, 0).edit();
+  if (optIn) {
+   if (uid < 10000 || uid >= 99000) return false;
+   ed.putBoolean("l3_opt_in:" + pkg, true).putInt("l3_uid:" + pkg, uid);
+  } else {
+   ed.remove("l3_opt_in:" + pkg).remove("l3_uid:" + pkg);
+  }
+  return ed.commit();
+ }
+
+ static boolean recordVerifiedBgEpoch(Context c, String pkg, String epochKey) {
+  if (!isSafePackageName(pkg) || epochKey == null || epochKey.trim().isEmpty()) return false;
+  SharedPreferences sp = c.getSharedPreferences(AUTH_PREFS, 0);
+  String k = "bg_epochs:" + pkg;
+  LinkedHashSet<String> set = new LinkedHashSet<>(sp.getStringSet(k, Collections.emptySet()));
+  if (set.contains(epochKey)) return true;
+  set.add(epochKey);
+  while (set.size() > MAX_REPEAT_EPOCHS) {
+   Iterator<String> it = set.iterator();
+   if (it.hasNext()) { it.next(); it.remove(); }
+  }
+  return sp.edit().putStringSet(k, new HashSet<>(set)).commit();
+ }
+
+ static AppControlEngine.AppAuth getAppAuth(Context c, String pkg) {
+  if (!isSafePackageName(pkg)) return AppControlEngine.AppAuth.none();
+  SharedPreferences sp = c.getSharedPreferences(AUTH_PREFS, 0);
+  boolean l2 = sp.getBoolean("l2_auth:" + pkg, false);
+  int l2Uid = sp.getInt("l2_uid:" + pkg, -1);
+  boolean l3 = sp.getBoolean("l3_opt_in:" + pkg, false);
+  int l3Uid = sp.getInt("l3_uid:" + pkg, -1);
+  int repeats = sp.getStringSet("bg_epochs:" + pkg, Collections.emptySet()).size();
+  return new AppControlEngine.AppAuth(l2, l2Uid, l3, l3Uid, repeats);
+ }
+
  static boolean isSafePackageName(String pkg) {
-  return pkg != null && pkg.matches("[a-zA-Z0-9_.]+");
+  return AppControlEngine.isSafePackageName(pkg);
  }
 
  static String bucketName(String raw) {
@@ -100,43 +195,281 @@ class AppController {
   return "unknown";
  }
 
+ /** Cached informational bucket read (NOT for pre/post mutation checks). */
  static String getStandbyBucket(Context c, String pkg) {
   if (!isSafePackageName(pkg) || !ShizukuBridge.hasShizukuPermission(c)) return "unknown";
-  ShizukuBridge.CmdResult r = ShizukuBridge.exec(c, new String[]{"am", "get-standby-bucket", pkg}, false);
+  ShizukuBridge.CmdResult r = ShizukuBridge.exec(c, new String[]{"am", "get-standby-bucket", pkg}, false, false);
   return r.ok ? bucketName(r.output) : "unknown";
  }
 
+ /** Uncached live bucket read bypassing CommandCache (required before/after all writes & rollbacks). */
+ static String getStandbyBucketFresh(Context c, String pkg) {
+  if (!isSafePackageName(pkg) || !ShizukuBridge.hasShizukuPermission(c)) return "unknown";
+  ShizukuBridge.CmdResult r = ShizukuBridge.exec(c, new String[]{"am", "get-standby-bucket", pkg}, false, true);
+  return r.ok ? bucketName(r.output) : "unknown";
+ }
+
+ /** Resolves single-app UID metadata safely; returns -1 if missing/shared/system/isolated. */
+ static int resolveSingleAppUid(Context c, String pkg) {
+  if (!isSafePackageName(pkg)) return -1;
+  try {
+   PackageManager pm = c.getPackageManager();
+   PackageInfo info = pm.getPackageInfo(pkg, 0);
+   if (info.applicationInfo == null || info.sharedUserId != null) return -1;
+   int uid = info.applicationInfo.uid;
+   if (uid < 10000 || uid >= 99000) return -1;
+   String[] pkgs = pm.getPackagesForUid(uid);
+   if (pkgs == null || pkgs.length != 1 || !pkg.equals(pkgs[0])) return -1;
+   return uid;
+  } catch (Exception unavailable) {
+   return -1;
+  }
+ }
+
+ static AppControlEngine.RuntimeProtected collectRuntimeProtected(Context c) {
+  boolean inCall = false;
+  boolean mediaActive = false;
+  HashSet<String> a11y = new HashSet<>();
+  HashSet<String> vpn = new HashSet<>();
+  HashSet<String> admins = new HashSet<>();
+  String ime = "";
+  String launcher = "";
+  String dialer = "";
+  String sms = "";
+  try {
+   AudioManager am = c.getSystemService(AudioManager.class);
+   if (am != null) {
+    int mode = am.getMode();
+    inCall = (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_RINGTONE);
+    mediaActive = am.isMusicActive();
+   }
+  } catch (Exception ignored) {}
+  try {
+   AccessibilityManager acm = c.getSystemService(AccessibilityManager.class);
+   if (acm != null) {
+    List<AccessibilityServiceInfo> list = acm.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
+    if (list != null) {
+     for (AccessibilityServiceInfo info : list) {
+      if (info != null && info.getResolveInfo() != null && info.getResolveInfo().serviceInfo != null) {
+       a11y.add(info.getResolveInfo().serviceInfo.packageName);
+      }
+     }
+    }
+   }
+  } catch (Exception ignored) {}
+  try {
+   String rawIme = Settings.Secure.getString(c.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+   if (rawIme != null && rawIme.contains("/")) ime = rawIme.substring(0, rawIme.indexOf('/'));
+  } catch (Exception ignored) {}
+  try {
+   PackageManager pm = c.getPackageManager();
+   Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+   ResolveInfo ri = pm.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
+   if (ri != null && ri.activityInfo != null) launcher = ri.activityInfo.packageName;
+   // Flag apps holding BIND_VPN_SERVICE permission as VPN apps for protection.
+   List<ResolveInfo> vpnSvcs = pm.queryIntentServices(new Intent("android.net.VpnService"), 0);
+   if (vpnSvcs != null) {
+    for (ResolveInfo vi : vpnSvcs) {
+     if (vi != null && vi.serviceInfo != null) vpn.add(vi.serviceInfo.packageName);
+    }
+   }
+  } catch (Exception ignored) {}
+  try {
+   DevicePolicyManager dpm = c.getSystemService(DevicePolicyManager.class);
+   if (dpm != null) {
+    List<ComponentName> active = dpm.getActiveAdmins();
+    if (active != null) {
+     for (ComponentName cn : active) if (cn != null) admins.add(cn.getPackageName());
+    }
+   }
+  } catch (Exception ignored) {}
+  try {
+   TelecomManager tm = c.getSystemService(TelecomManager.class);
+   if (tm != null && tm.getDefaultDialerPackage() != null) dialer = tm.getDefaultDialerPackage();
+  } catch (Exception ignored) {}
+  try {
+   String s = Telephony.Sms.getDefaultSmsPackage(c);
+   if (s != null) sms = s;
+  } catch (Exception ignored) {}
+  return new AppControlEngine.RuntimeProtected(
+   inCall, mediaActive, "", Collections.emptySet(), Collections.emptySet(), Collections.emptySet(),
+   a11y, vpn, ime, launcher, admins, dialer, sms
+  );
+ }
+
+ static AppControlEngine.OwnershipRecord loadOwnership(Context c, String pkg) {
+  if (!isSafePackageName(pkg)) return null;
+  String raw = c.getSharedPreferences(OWN_PREFS, 0).getString(pkg, null);
+  return AppControlEngine.OwnershipRecord.decode(raw);
+ }
+
+ static List<AppControlEngine.OwnershipRecord> loadAllOwnership(Context c) {
+  ArrayList<AppControlEngine.OwnershipRecord> out = new ArrayList<>();
+  for (Map.Entry<String, ?> e : c.getSharedPreferences(OWN_PREFS, 0).getAll().entrySet()) {
+   if (e.getValue() instanceof String) {
+    AppControlEngine.OwnershipRecord rec = AppControlEngine.OwnershipRecord.decode((String) e.getValue());
+    if (rec != null) out.add(rec);
+   }
+  }
+  return out;
+ }
+
+ static boolean hasPendingOwnership(Context c) {
+  for (AppControlEngine.OwnershipRecord r : loadAllOwnership(c)) {
+   if (AppControlEngine.OWN_PENDING_WRITE.equals(r.state)
+       || AppControlEngine.OWN_PENDING_ROLLBACK.equals(r.state)
+       || AppControlEngine.OWN_ROLLBACK_FAILED.equals(r.state)) return true;
+  }
+  return false;
+ }
+
+ private static AppControlEngine.MutationCoordinator newCoordinator(Context c) {
+  final Context app = c.getApplicationContext();
+  return new AppControlEngine.MutationCoordinator(new AppControlEngine.MutationBackend() {
+   public String readBucketFresh(String pkg) {
+    return getStandbyBucketFresh(app, pkg);
+   }
+
+   public boolean writeBucket(String pkg, String bucketArg) {
+    if (!ShizukuBridge.hasShizukuPermission(app)) return false;
+    return ShizukuBridge.exec(app, new String[]{"am", "set-standby-bucket", pkg, bucketArg}, false, true).ok;
+   }
+
+   public boolean persistOwnership(AppControlEngine.OwnershipRecord rec) {
+    if (rec == null || !isSafePackageName(rec.pkg)) return false;
+    return app.getSharedPreferences(OWN_PREFS, 0).edit().putString(rec.pkg, rec.encode()).commit();
+   }
+
+   public boolean removeOwnership(String pkg) {
+    return app.getSharedPreferences(OWN_PREFS, 0).edit().remove(pkg).commit();
+   }
+
+   public AppControlEngine.OwnershipRecord loadOwnership(String pkg) {
+    return AppController.loadOwnership(app, pkg);
+   }
+
+   public List<AppControlEngine.OwnershipRecord> loadAllOwnership() {
+    return AppController.loadAllOwnership(app);
+   }
+
+   public boolean isEmergencyStop() {
+    return Main.prefs(app).getBoolean("autopilot_stop", false);
+   }
+
+   public long nowMs() {
+    return System.currentTimeMillis();
+   }
+
+   public AppControlEngine.GateResult recheckGate(AppControlEngine.GateInput in, String liveFreshBucket) {
+    // Re-read live policies, whitelist, auth, UID, and runtime protections at apply time!
+    int uid = resolveSingleAppUid(app, in.pkg);
+    boolean uidOk = uid >= 10000 && uid < 99000;
+    BatteryInfo.Snapshot snap = BatteryInfo.read(app);
+    boolean charging = snap.isChargingOrFull() || in.charging;
+    AppControlEngine.GateInput live = new AppControlEngine.GateInput(
+     in.pkg, in.requestedLevel, isEmergencyStop() || in.emergencyStop,
+     charging, in.chargingBoundary,
+     uid, !uidOk || in.sharedUid, !uidOk || in.isSystemUid,
+     uidOk ? UidResolver.KIND_APP : UidResolver.KIND_UNKNOWN,
+     uidOk ? 1 : 0,
+     in.stats, in.appDrain, in.snapshotWallMs, System.currentTimeMillis(), in.maxEvidenceAgeMs,
+     in.repeatReviewFlag, getAppAuth(app, in.pkg),
+     getAllPolicies(app), getUserAddedWhitelist(app), getUserRemovedWhitelist(app),
+     collectRuntimeProtected(app), in.expectedBucket, liveFreshBucket,
+     in.ownsExistingL2, in.reasonSummary
+    );
+    return AppControlEngine.evaluateGate(live);
+   }
+
+   public void onRecoveredApplied(AppControlEngine.OwnershipRecord rec) {
+    if (rec == null) return;
+    int legacyLevel = AppControlEngine.toLegacyActionLevel(rec.level);
+    if (legacyLevel <= 0) return;
+    Store.get(app).upsertAiAction(new AdaptiveAi.ActionRecord(
+     rec.pkg, legacyLevel, rec.prevBucket, -1, rec.updatedAt, -1,
+     AdaptiveAi.STATUS_ACTIVE, 0, rec.reason
+    ));
+   }
+
+   public void onLog(String action, boolean ok, String detail) {
+    DiagLog.record(app, "appctl", action, ok, ok ? 0 : -1, detail);
+   }
+  });
+ }
+
+ /** Strict Phase 3D apply entrypoint using full GateInput, fresh reads, and pre-write ownership. */
+ static AppControlEngine.MutationOutcome applyControlled(Context c, AppControlEngine.GateInput in, String expectedBucket) {
+  synchronized (MUTATION_LOCK) {
+   return newCoordinator(c).apply(in, expectedBucket);
+  }
+ }
+
  /**
-  * Applies gradual restriction (level 1 = rare, level 2 = restricted).
-  * Hard-refuses any package protected by SmartWhitelist.
+  * Legacy-signature helper (legacy level 1 = rare/L2, 2 = restricted/L3).
+  * Enforces fresh cache-bypassed reads, single-app UID identity, runtime protections,
+  * emergency stop, charging check, pre-write ownership persistence, and explicit auth.
   */
- static boolean restrictApp(Context c, String pkg, int level,String expected) {
-  if (Main.prefs(c).getBoolean("autopilot_stop",false)||!isSafePackageName(pkg) || isProtected(c, pkg)||!AppPolicy.canAutoRestrict(pkg,getAllPolicies(c),getUserAddedWhitelist(c),getUserRemovedWhitelist(c))) return false;
-  if (!ShizukuBridge.hasShizukuPermission(c)) return false;
-  if(level!=1&&level!=2)return false;
-  try{
-   android.content.pm.PackageManager pm=c.getPackageManager();
-   android.content.pm.PackageInfo info=pm.getPackageInfo(pkg,0);
-   if(info.applicationInfo==null||info.sharedUserId!=null||info.applicationInfo.uid<10000||info.applicationInfo.uid>=99000)return false;
-   String[] packages=pm.getPackagesForUid(info.applicationInfo.uid);
-   if(packages==null||packages.length!=1||!pkg.equals(packages[0]))return false;
-  }catch(Exception unavailable){return false;}
-  String before=getStandbyBucket(c,pkg);
-  if(!before.equals(expected)||!java.util.Arrays.asList("active","working_set","frequent").contains(before))return false;
-  if(Main.prefs(c).getBoolean("autopilot_stop",false))return false;
-  String targetBucket = level >= 2 ? "restricted" : "rare";
-  ShizukuBridge.CmdResult r1 = ShizukuBridge.exec(c, new String[]{"am", "set-standby-bucket", pkg, targetBucket}, false);
-  if (!r1.ok) return false;
-  return targetBucket.equals(getStandbyBucket(c,pkg));
+ static boolean restrictApp(Context c, String pkg, int level, String expected) {
+  if (level != 1 && level != 2) return false;
+  int controlLevel = AppControlEngine.fromLegacyActionLevel(level);
+  int uid = resolveSingleAppUid(c, pkg);
+  if (uid < 0) return false;
+  BatteryInfo.Snapshot snap = BatteryInfo.read(c);
+  if (snap.isChargingOrFull()) return false;
+  BatteryStatsParser.Report stats = Saver.getVerifiedDeltaForApp(pkg);
+  BatteryStatsParser.AppDrain ad = null;
+  if (stats != null) {
+   for (BatteryStatsParser.AppDrain d : stats.topApps) {
+    if (pkg.equals(d.label)) { ad = d; break; }
+   }
+  }
+  long snapWall = Saver.evidenceSnapshotWallMs();
+  AppControlEngine.GateInput in = new AppControlEngine.GateInput(
+   pkg, controlLevel, Main.prefs(c).getBoolean("autopilot_stop", false),
+   snap.isChargingOrFull(), Saver.isChargingBoundaryActive(),
+   uid, false, false, UidResolver.KIND_APP, 1,
+   stats, ad, snapWall, System.currentTimeMillis(), EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+   false, getAppAuth(c, pkg),
+   getAllPolicies(c), getUserAddedWhitelist(c), getUserRemovedWhitelist(c),
+   collectRuntimeProtected(c), expected, null, false, ""
+  );
+  return applyControlled(c, in, expected).ok;
  }
- static boolean restoreApp(Context c,String pkg,String prevBucket,int level){
-  if(!isSafePackageName(pkg)||!java.util.Arrays.asList("active","working_set","frequent").contains(prevBucket))return false;
-  String cur=getStandbyBucket(c,pkg);
-  if(prevBucket.equals(cur))return true;
-  if(!(level==1?"rare":"restricted").equals(cur))return false;
-  String target="working_set".equals(prevBucket)?"20":"active".equals(prevBucket)?"10":"30";
-  return ShizukuBridge.exec(c,new String[]{"am","set-standby-bucket",pkg,target},false).ok&&prevBucket.equals(getStandbyBucket(c,pkg));
+
+ /**
+  * Safe rollback/restore using fresh cache-bypassed reads and manual-override protection.
+  * Seeds ownership from legacy ai_actions rows when upgrading from pre-3D builds.
+  */
+ static boolean restoreApp(Context c, String pkg, String prevBucket, int level) {
+  if (!isSafePackageName(pkg) || !AppControlEngine.isReversibleSourceBucket(prevBucket)) return false;
+  synchronized (MUTATION_LOCK) {
+   AppControlEngine.OwnershipRecord existing = loadOwnership(c, pkg);
+   if (existing == null) {
+    int controlLevel = AppControlEngine.fromLegacyActionLevel(level);
+    String target = AppControlEngine.bucketForLevel(controlLevel);
+    if (target.isEmpty()) return false;
+    AppControlEngine.OwnershipRecord seeded = new AppControlEngine.OwnershipRecord(
+     pkg, resolveSingleAppUid(c, pkg), prevBucket, target, controlLevel,
+     AppControlEngine.OWN_APPLIED, System.currentTimeMillis(), "legacy_restore"
+    );
+    if (!c.getSharedPreferences(OWN_PREFS, 0).edit().putString(pkg, seeded.encode()).commit()) {
+     return false;
+    }
+   }
+   return newCoordinator(c).rollback(pkg, "restore").ok;
+  }
  }
+
+ /** Recovers pending writes and rollbacks after process death (call off UI thread). */
+ static AppControlEngine.RecoveryReport recoverPending(Context c) {
+  if (!ShizukuBridge.hasShizukuPermission(c) || !hasPendingOwnership(c)) {
+   return new AppControlEngine.RecoveryReport(0, 0, 0, 0, 0);
+  }
+  synchronized (MUTATION_LOCK) {
+   return newCoordinator(c).recoverPending();
+  }
+ }
+
  static Intent appInfoIntent(String pkg) {
   return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg));
  }

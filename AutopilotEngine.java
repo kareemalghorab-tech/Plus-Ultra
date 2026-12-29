@@ -18,15 +18,25 @@ class AutopilotEngine {
   final int level;
   final int recommendedMode;
   final boolean canAutoApply;
+  final boolean canAutoRestrictApps;
+  final boolean allowAggressiveIdle;
   final boolean emergencyStopped;
   final String context;
   final String reasonAr;
 
   Plan(int level, int recommendedMode, boolean canAutoApply, boolean emergencyStopped,
        String context, String reasonAr) {
+   this(level, recommendedMode, canAutoApply, false, false, emergencyStopped, context, reasonAr);
+  }
+
+  Plan(int level, int recommendedMode, boolean canAutoApply, boolean canAutoRestrictApps,
+       boolean allowAggressiveIdle, boolean emergencyStopped,
+       String context, String reasonAr) {
    this.level = level;
    this.recommendedMode = recommendedMode;
    this.canAutoApply = canAutoApply;
+   this.canAutoRestrictApps = canAutoRestrictApps;
+   this.allowAggressiveIdle = allowAggressiveIdle;
    this.emergencyStopped = emergencyStopped;
    this.context = context;
    this.reasonAr = reasonAr;
@@ -37,11 +47,11 @@ class AutopilotEngine {
                     String context, BatteryBudget.Forecast budget, ScreenOffOptimizer.Decision offDec,
                     int batteryLevel, boolean charging) {
   if (emergencyStop) {
-   return new Plan(LEVEL_MONITOR, PowerMode.PERFORMANCE, false, true, context,
+   return new Plan(LEVEL_MONITOR, PowerMode.PERFORMANCE, false, false, false, true, context,
     Lang.pick("Emergency Stop active — no automatic changes.","تم تفعيل زر الإيقاف الطارئ — لا توجد تغييرات تلقائية."));
   }
   if (charging) {
-   return new Plan(autonomyLevel, PowerMode.DYNAMIC, false, false, context,
+   return new Plan(autonomyLevel, PowerMode.DYNAMIC, false, false, false, false, context,
     Lang.pick("Charging — settings restored to normal.","الهاتف على الشاحن — الإعدادات مسترجعة للوضع الطبيعي."));
   }
   int targetMode = currentMode;
@@ -65,20 +75,24 @@ class AutopilotEngine {
    reason = budget.summaryAr;
   } else if (ContextEngine.CTX_WORK.equals(context)) {
    targetMode = PowerMode.WORK;
-   reason = Lang.pick("Work/clinic context — stable balance with 120Hz.","سياق عمل/عيادة — توازن مستقر مع 120Hz.");
+   reason = Lang.pick("Work context — stable balance with 120Hz.","سياق عمل — توازن مستقر مع 120Hz.");
   } else {
    targetMode = PowerMode.ULTRA_120HZ;
    reason = Lang.pick("Default smart mode preserving adaptive 120Hz.","الوضع الافتراضي الذكي مع الحفاظ على 120Hz التكيّفي.");
   }
 
   boolean canApply = !modeLocked && (autonomyLevel == LEVEL_ASSISTED || autonomyLevel == LEVEL_AUTONOMOUS);
-  return new Plan(autonomyLevel, targetMode, canApply, false, context, reason);
+  // Strict L2 vs L3 separation: only Level 3 may propose aggressive idle / app-control actions
+  // (still gated per-app by AppControlEngine explicit opt-in & verified evidence).
+  boolean allowAggressive = !modeLocked && autonomyLevel == LEVEL_AUTONOMOUS;
+  boolean canRestrictApps = !modeLocked && autonomyLevel == LEVEL_AUTONOMOUS;
+  return new Plan(autonomyLevel, targetMode, canApply, canRestrictApps, allowAggressive, false, context, reason);
  }
 
  static String levelLabelAr(int level) {
-  if (level == LEVEL_AUTONOMOUS) return Lang.pick("Level 3: Full auto control (within limits)","المستوى 3: تحكم تلقائي كامل (ضمن الحدود)");
-  if (level == LEVEL_ASSISTED) return Lang.pick("Level 2: Assisted optimization (reversible)","المستوى 2: تحسين بمساعدة (قابل للاسترجاع)");
-  if (level == LEVEL_RECOMMEND) return Lang.pick("Level 1: Recommendations only (manual approval)","المستوى 1: توصيات فقط (بموافقة يدوية)");
+  if (level == LEVEL_AUTONOMOUS) return Lang.pick("Level 3: Restricted (strong opt-in + repeat evidence)","المستوى 3: تحكم مشدد (موافقة منفصلة + أدلة متكررة)");
+  if (level == LEVEL_ASSISTED) return Lang.pick("Level 2: Assisted (reversible authorized tweaks)","المستوى 2: تحسين بمساعدة (مصرح وقابل للاسترجاع)");
+  if (level == LEVEL_RECOMMEND) return Lang.pick("Level 1: Recommendations only (default)","المستوى 1: توصيات فقط (الافتراضي)");
   return Lang.pick("Level 0: Monitor only (no changes)","المستوى 0: مراقبة فقط (بدون تعديل)");
  }
 }

@@ -103,14 +103,22 @@
 - **UI self-suppression fix:** `IncidentTracker.allowAlert()` returns `true` when `nowMs == prev` so re-evaluating the exact same recorded incident (e.g., `drawAnalytics()` right after `Main.sample()`) is not suppressed as its own repeat; subsequent distinct incidents within 6 h remain suppressed.
 - **Verification:** `Phase3CTest` expanded to **64 checks** (both `en` and `ar`); all 23 JVM suites, `PulseK.apk` (309K, v3 sig), `Phase1AndroidTest` (100 checks), and `Phase2AndroidTest` (48 checks) pass.
 
-> **Note for Phase 3D (Wakelock-only Attribution = `0.35`):** Single-package apps with valid background wakelock evidence but missing per-UID mAh (`UNKNOWN`) intentionally retain `attributionScore = 0.35` (recommendation-grade). Do **not** lower `EvidenceValidator.MIN_AUTO_ATTRIBUTION` (`0.60`) to admit wakelock-only apps into autonomous restriction; evaluate explicit opt-in or corroborating multi-metric policy separately during Phase 3D design review.
+### Phase 3D — Graduated L0–L3 Application Control & Safety Hardening
+
+- **[`AppControlEngine.java`](../AppControlEngine.java):** Pure-Java L0–L3 controller (`L0` observe, `L1` recommend default, `L2` reversible `"rare"` requiring explicit UID-bound per-app authorization, `L3` `"restricted"` requiring separate strong UID-bound opt-in AND `>= 2` verified repeat per-UID background-drain windows). Never force-stops, disables, or uninstalls apps.
+- **Fail-closed protections & apply-time re-check:** Rejects emergency stop, charging/charging boundary, missing/stale/truncated/unverified/short-window evidence, shared/system/isolated/unknown/multi-package UIDs, UID identity change, attribution `< 0.60` (keeps single-package wakelock-only `0.35` strictly at L1 recommend), cumulative mAh alone, protected categories (calls, messaging, media, navigation, banking/auth, health/medical, alarm/calendar, VPN, keyboard/launcher/GMS, core system), runtime active/role apps (foreground, call, dialer, SMS, media, navigation, enabled accessibility, VPN service, IME, launcher, device admin), user whitelist, and manual bucket overrides.
+- **Cache bypass, serialization, pre-write ownership & recovery ([`AppController.java`](../AppController.java)):** Added `getStandbyBucketFresh()` (`bypassCache = true`) before AND after every write and rollback (eliminating the 60 s cached bucket risk); serialized all mutations under one lock; persists ownership synchronously (`commit()`) BEFORE every write/rollback (aborts on commit failure); reconciles `pending_write`, `pending_rollback`, and `rollback_failed` after process death on `BG_EXECUTOR` without overriding manual changes.
+- **Fixed IDs:** `BUG-12` (`AppController.syncPolicyWhitelist()` clears `whitelist/added` on ALL non-`PROTECTED` transitions), `ML-07` (`AdaptiveAi.planWithPolicies()` enforces full `AppPolicy` map + protected categories), and `AutopilotEngine` L2 vs L3 separation (`canAutoRestrictApps` / `allowAggressiveIdle` true only at L3).
+- **EN/AR UI ([`Main.java`](../Main.java)):** Per-app L2/L3 opt-in toggles with UID binding & repeat counter in policy editor, EN/AR preview before apply, Stop & Undo controls, and rootless manual App Info guidance when Shizuku is inactive. Zero new polling or wakeups.
+- **Remaining limitations:** Physical-device validation on SM-S741B (Android 17 / API 37) pending; Phase 3E (`autopilot_actions` SQLite audit log, matched-window causal evaluation, full AI dashboard) awaits review of 3D.
+
+> **Note for Phase 3D (Wakelock-only Attribution = `0.35`):** Single-package apps with valid background wakelock evidence but missing per-UID mAh (`UNKNOWN`) intentionally retain `attributionScore = 0.35` (recommendation-grade). `EvidenceValidator.MIN_AUTO_ATTRIBUTION` (`0.60`) remains unchanged; wakelock-only apps stay strictly at L1 recommend.
 
 ---
 
 ## 3. Staged Roadmap & Remaining Work
 
-- **3D (next after 3C review):** Graduated L0–L3 app control with full policy sync (`BUG-12`), `ML-07` fix, expanded protection categories, Level 2 vs Level 3 separation, and review of wakelock-only `0.35` recommendation-grade attribution (keeping `MIN_AUTO_ATTRIBUTION = 0.60`).
-- **3E:** Closed-loop `autopilot_actions` SQLite persistence, matched-window evaluation (`ML-02`), bilingual AI dashboard, undo & learning reset controls.
+- **3E (next after 3D review):** Closed-loop `autopilot_actions` SQLite persistence, matched-window evaluation (`ML-02`), bilingual AI dashboard, undo & learning reset controls.
 
 ---
 

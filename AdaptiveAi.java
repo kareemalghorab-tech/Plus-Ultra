@@ -96,6 +96,16 @@ class AdaptiveAi {
                                            Map<String, ActionRecord> history,
                                            Set<String> userAddedWl, Set<String> userRemovedWl,
                                            PowerMode.Profile mode, long nowMs) {
+  return planWithPolicies(review, stats, foregroundTotals7d, history, null, userAddedWl, userRemovedWl, mode, nowMs);
+ }
+
+ /** Phase 3D (ML-07 fix): enforces full AppPolicy map and protected app categories during planning. */
+ static List<Decision> planWithPolicies(Review review, BatteryStatsParser.Report stats,
+                                        Map<String, Long> foregroundTotals7d,
+                                        Map<String, ActionRecord> history,
+                                        Map<String, String> userPolicies,
+                                        Set<String> userAddedWl, Set<String> userRemovedWl,
+                                        PowerMode.Profile mode, long nowMs) {
   List<Decision> out = new ArrayList<>();
   if (mode == null || !mode.autoRestrictApps || mode.maxRestrictLevel <= 0) return out;
 
@@ -115,6 +125,8 @@ class AdaptiveAi {
 
   for (String pkg : candidates) {
    if (SmartWhitelist.isProtected(pkg, null, userAddedWl, userRemovedWl)) continue;
+   if (!AppPolicy.canAutoRestrict(pkg, userPolicies, userAddedWl, userRemovedWl)) continue;
+   if (!AppControlEngine.protectedCategory(pkg).isEmpty()) continue;
 
    ActionRecord prev = history != null ? history.get(pkg) : null;
    if (prev != null) {

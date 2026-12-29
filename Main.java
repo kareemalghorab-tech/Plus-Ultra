@@ -844,6 +844,14 @@ public class Main extends Activity {
    p.edit().putLong("last_user_activity_ms", nowResume).apply();
   }
   if(!recovering)content.post(()->{if(isUiAlive()&&!recovering){requestOptimization(false);draw();}});
+  final Context appCtx = getApplicationContext();
+  BG_EXECUTOR.execute(() -> {
+   try {
+    if (AppController.hasPendingOwnership(appCtx) && ShizukuBridge.hasShizukuPermission(appCtx)) {
+     AppController.recoverPending(appCtx);
+    }
+   } catch (RuntimeException ignored) {}
+  });
  }
 
  private void toggleLearning() {
@@ -2083,17 +2091,79 @@ public class Main extends Activity {
     labels[i] = name + " — " + AppPolicy.labelAr(AppController.getPolicy(this, pkg));
    }
    new AlertDialog.Builder(this)
-    .setTitle(Lang.pick("App management policy (no default protection for Samsung Health)","سياسة إدارة التطبيقات (بدون حماية افتراضية لـ Samsung Health)"))
+    .setTitle(Lang.pick("App management policy (L0–L3 & 7 policies)","سياسة إدارة التطبيقات (L0–L3 و7 سياسات)"))
     .setItems(labels, (d, idx) -> {
      String pkg = pkgs.get(idx);
      if (AppPolicy.isCoreSystemProtected(pkg)) { msg(Lang.pick("Core system component — protected for stability","مكوّن نظام أساسي — محمي لضمان الاستقرار")); return; }
+     String cat = AppControlEngine.protectedCategory(pkg);
+     AppControlEngine.AppAuth auth = AppController.getAppAuth(this, pkg);
+     int curUid = AppController.resolveSingleAppUid(this, pkg);
+     String l2State = auth.l2Authorized && (auth.l2BoundUid <= 0 || auth.l2BoundUid == curUid) ? Lang.pick("ON","مفعّل") : Lang.pick("OFF","متوقف");
+     String l3State = auth.l3OptIn && (auth.l3BoundUid <= 0 || auth.l3BoundUid == curUid) ? Lang.pick("ON","مفعّل") : Lang.pick("OFF","متوقف");
      String[] pols = {AppPolicy.AUTO_MANAGED, AppPolicy.PROTECTED, AppPolicy.MANUAL, AppPolicy.RESTRICTED, AppPolicy.EXCLUDED_EXPERIMENTS, AppPolicy.MONITOR_ONLY, AppPolicy.TEMP_RESTRICT};
-     String[] polNames = {Lang.pick("Auto-managed","إدارة تلقائية"), Lang.pick("Fully protected","محمي بالكامل"), Lang.pick("Manual control only","تحكم يدوي فقط"), Lang.pick("Restricted","مقيّد"), Lang.pick("Excluded from experiments","مستثنى من التجارب"), Lang.pick("Monitor only","مراقبة فقط"), Lang.pick("Temporary restriction","تقييد مؤقت")};
-     new AlertDialog.Builder(this).setTitle(pkg).setItems(polNames, (d2, pi) -> {
-      AppController.setPolicy(this, pkg, pols[pi]);
-      msg(Lang.pick("Updated policy for ","تم تحديث سياسة ") + pkg + " ← " + polNames[pi]);
-      draw();
-     }).show();
+     String[] polNames = {
+      Lang.pick("Auto-managed","إدارة تلقائية"),
+      Lang.pick("Fully protected","محمي بالكامل"),
+      Lang.pick("Manual control only","تحكم يدوي فقط"),
+      Lang.pick("Restricted","مقيّد"),
+      Lang.pick("Excluded from experiments","مستثنى من التجارب"),
+      Lang.pick("Monitor only","مراقبة فقط"),
+      Lang.pick("Temporary restriction","تقييد مؤقت"),
+      Lang.pick("Toggle L2 Rare auth (" + l2State + ")","تبديل تفويض L2 Rare (" + l2State + ")"),
+      Lang.pick("Toggle L3 Restricted strong opt-in (" + l3State + ", " + auth.verifiedRepeatBgCount + "/2)","تبديل موافقة L3 المشددة (" + l3State + "، " + auth.verifiedRepeatBgCount + "/2)"),
+      Lang.pick("Open App Info (rootless control)","فتح معلومات التطبيق (بدون روت)")
+     };
+     new AlertDialog.Builder(this)
+      .setTitle(pkg + (cat.isEmpty() ? "" : " [" + cat + "]"))
+      .setItems(polNames, (d2, pi) -> {
+       if (pi < pols.length) {
+        AppController.setPolicy(this, pkg, pols[pi]);
+        msg(Lang.pick("Updated policy for ","تم تحديث سياسة ") + pkg + " ← " + polNames[pi]);
+        draw();
+       } else if (pi == pols.length) {
+        if (!cat.isEmpty()) { msg(Lang.pick("Protected category (" + cat + ") — cannot authorize auto-restriction.","فئة محمية (" + cat + ") — لا يمكن تفويض التقييد التلقائي.")); return; }
+        if (curUid < 0) { msg(Lang.pick("Shared/system/unavailable UID — cannot authorize.","UID مشترك أو غير صالح — لا يمكن التفويض.")); return; }
+        boolean nextL2 = !(auth.l2Authorized && auth.l2BoundUid == curUid);
+        if (nextL2) {
+         new AlertDialog.Builder(this)
+          .setTitle(Lang.pick("Authorize L2 Rare for ","تفويض L2 Rare لـ ") + pkg)
+          .setMessage(Lang.pick("Allows reversible Rare bucket (UID " + curUid + ") only when verified non-stale background evidence exists. Notifications may be delayed. Undo anytime.",
+                                "يسمح بحالة Rare القابلة للاسترجاع (UID " + curUid + ") عند وجود أدلة خلفية موثّقة فقط. قد تتأخر الإشعارات. يمكنك التراجع في أي وقت."))
+          .setPositiveButton(Lang.pick("Authorize L2","تفويض L2"), (dd, ww) -> {
+           boolean ok = AppController.setL2Authorized(this, pkg, curUid, true);
+           msg(ok ? Lang.pick("L2 authorized (UID-bound)","تم تفويض L2 (مرتبط بـ UID)") : Lang.pick("Failed to save auth","تعذّر حفظ التفويض"));
+           draw();
+          })
+          .setNegativeButton(Lang.pick("Cancel","إلغاء"), null).show();
+        } else {
+         AppController.setL2Authorized(this, pkg, -1, false);
+         msg(Lang.pick("L2/L3 authorization revoked","تم إلغاء تفويض L2/L3"));
+         draw();
+        }
+       } else if (pi == pols.length + 1) {
+        if (!cat.isEmpty()) { msg(Lang.pick("Protected category (" + cat + ") — cannot opt in to L3.","فئة محمية (" + cat + ") — لا يمكن تفعيل L3.")); return; }
+        if (curUid < 0) { msg(Lang.pick("Shared/system/unavailable UID — cannot opt in.","UID مشترك أو غير صالح — لا يمكن التفعيل.")); return; }
+        boolean nextL3 = !(auth.l3OptIn && auth.l3BoundUid == curUid);
+        if (nextL3) {
+         new AlertDialog.Builder(this)
+          .setTitle(Lang.pick("Strong L3 opt-in for ","موافقة مشددة L3 لـ ") + pkg)
+          .setMessage(Lang.pick("Separate opt-in for Restricted bucket (UID " + curUid + "). Applied ONLY after ≥2 verified repeat background-drain windows. May strongly delay background sync/notifications. Never force-stops or disables app.",
+                                "موافقة منفصلة لحالة Restricted (UID " + curUid + "). تُطبّق فقط بعد ≥2 فترات استنزاف خلفية موثّقة ومتكررة. قد يؤخر المزامنة والإشعارات بشدة. لا يقوم بإيقاف إجباري أو تعطيل التطبيق."))
+          .setPositiveButton(Lang.pick("Confirm L3 opt-in","تأكيد موافقة L3"), (dd, ww) -> {
+           boolean ok = AppController.setL3OptIn(this, pkg, curUid, true);
+           msg(ok ? Lang.pick("L3 opt-in saved (needs ≥2 verified windows)","تم حفظ موافقة L3 (يلزم ≥2 فترات موثّقة)") : Lang.pick("Failed to save opt-in","تعذّر حفظ الموافقة"));
+           draw();
+          })
+          .setNegativeButton(Lang.pick("Cancel","إلغاء"), null).show();
+        } else {
+         AppController.setL3OptIn(this, pkg, -1, false);
+         msg(Lang.pick("L3 opt-in revoked","تم إلغاء موافقة L3"));
+         draw();
+        }
+       } else {
+        launch(AppController.appInfoIntent(pkg));
+       }
+      }).show();
     }).setNegativeButton(Lang.pick("Close","إغلاق"), null).show();
   } catch (Exception ex) { msg(Lang.pick("Couldn't load apps","تعذّر تحميل التطبيقات")); }
  }
@@ -2167,6 +2237,7 @@ public class Main extends Activity {
     if (lastStats != null) prevStats = lastStats;
     lastStats = rep;
     Saver.setCachedStats(rep);
+    Saver.recordVerifiedBgEpochs(getApplicationContext());
     lastRawBsHeader = firstLines(res.output, 12);
     lastStatsSource = "shizuku".equals(res.source) ? Lang.pick("Direct Shizuku","Shizuku مباشر") : Lang.pick("DUMP permission","صلاحية DUMP");
     lastStatsTime = java.lang.System.currentTimeMillis();
@@ -2223,10 +2294,13 @@ public class Main extends Activity {
 
  private void runAdaptiveAiPlan(List<AdaptiveAi.Decision> decisions, List<Model.Point> rows) {
   if (!ShizukuBridge.hasShizukuPermission(this)) {
+   String samplePkg = (decisions != null && !decisions.isEmpty()) ? decisions.get(0).pkg : "";
    new AlertDialog.Builder(this)
-    .setTitle(Lang.pick("Requires Shizuku for auto-apply","يتطلب Shizuku للتطبيق التلقائي"))
-    .setMessage(Lang.pick("Adaptive AI found ","اكتشف Adaptive AI عدد ") + decisions.size() + Lang.pick(" apps worth reviewing, but automatic App Standby Bucket control requires active Shizuku.\n\nWithout Shizuku, you can open each app's info from the Analytics tab."," تطبيق يستحق المراجعة، لكن التحكم التلقائي في App Standby Buckets يحتاج Shizuku نشط.\n\nبدون Shizuku تقدر تفتح معلومات كل تطبيق من تبويب التحليل."))
+    .setTitle(Lang.pick("Rootless mode — manual guidance","الوضع بدون روت — إرشاد يدوي"))
+    .setMessage(AppControlEngine.rootlessAdvice(samplePkg))
     .setPositiveButton(Lang.pick("Open Shizuku","فتح Shizuku"), (d, i) -> launch(ShizukuBridge.openShizukuIntent(this)))
+    .setNeutralButton(samplePkg.isEmpty() ? Lang.pick("Close","إغلاق") : Lang.pick("App Info","معلومات التطبيق"),
+     samplePkg.isEmpty() ? null : (d, i) -> launch(AppController.appInfoIntent(samplePkg)))
     .setNegativeButton(Lang.pick("Close","إغلاق"), null)
     .show();
    return;
@@ -2234,33 +2308,54 @@ public class Main extends Activity {
   double beforeRate = Model.averageRate(rows, 12);
   if (beforeRate < 0) beforeRate = p.getFloat("last", -1);
   final double baselineRate = beforeRate;
-  new Thread(() -> {
+  final Context appCtx = getApplicationContext();
+  BG_EXECUTOR.execute(() -> {
    int ok = 0;
    StringBuilder log = new StringBuilder();
    long now = java.lang.System.currentTimeMillis();
+   BatteryInfo.Snapshot snap = BatteryInfo.read(appCtx);
    for (AdaptiveAi.Decision dec : decisions) {
-    String prevBucket = AppController.getStandbyBucket(this, dec.pkg);
-    if (AppController.restrictApp(this, dec.pkg, dec.targetLevel,prevBucket)) {
+    int controlLevel = AppControlEngine.fromLegacyActionLevel(dec.targetLevel);
+    int uid = AppController.resolveSingleAppUid(appCtx, dec.pkg);
+    String prevBucket = AppController.getStandbyBucketFresh(appCtx, dec.pkg);
+    BatteryStatsParser.Report verifiedStats = Saver.getVerifiedDeltaForApp(dec.pkg);
+    BatteryStatsParser.AppDrain ad = null;
+    if (verifiedStats != null) {
+     for (BatteryStatsParser.AppDrain item : verifiedStats.topApps) {
+      if (dec.pkg.equals(item.label)) { ad = item; break; }
+     }
+    }
+    AppControlEngine.GateInput in = new AppControlEngine.GateInput(
+     dec.pkg, controlLevel, p.getBoolean("autopilot_stop", false),
+     snap.isChargingOrFull(), Saver.isChargingBoundaryActive(),
+     uid, uid < 0, uid < 0, uid >= 0 ? UidResolver.KIND_APP : UidResolver.KIND_UNKNOWN, uid >= 0 ? 1 : 0,
+     verifiedStats, ad, Saver.evidenceSnapshotWallMs(), now, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+     lastReview != null && lastReview.apps.get(dec.pkg) != null && lastReview.apps.get(dec.pkg).flag(),
+     AppController.getAppAuth(appCtx, dec.pkg),
+     AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
+     AppController.collectRuntimeProtected(appCtx), prevBucket, prevBucket, false, dec.reason
+    );
+    AppControlEngine.MutationOutcome out = AppController.applyControlled(appCtx, in, prevBucket);
+    if (out.ok && out.record != null) {
      store.upsertAiAction(new AdaptiveAi.ActionRecord(
-      dec.pkg, dec.targetLevel, prevBucket, baselineRate, now, -1,
+      dec.pkg, dec.targetLevel, out.record.prevBucket, baselineRate, now, -1,
       AdaptiveAi.STATUS_ACTIVE, 0, dec.reason, dec.curMahHr, dec.curWlMinHr
      ));
      ok++;
-     log.append("✓ ").append(dec.pkg).append(Lang.pick(" → level "," ← مستوى ")).append(dec.targetLevel).append('\n');
+     log.append("✓ ").append(dec.pkg).append(" (").append(out.record.prevBucket).append(" → ").append(out.record.targetBucket).append(")\n");
     } else {
-     log.append("• ").append(dec.pkg).append(Lang.pick(": protected or restriction failed\n",": محمي أو تعذّر التقييد\n"));
+     log.append("• ").append(dec.pkg).append(": ").append(out.message).append('\n');
     }
    }
    final int done = ok;
-   runOnUiThread(() -> {
-    if (isDestroyed()) return;
+   runOnUiIfAlive(() -> {
     new AlertDialog.Builder(this)
      .setTitle(Lang.pick("Adaptive AI result (","نتيجة Adaptive AI (") + done + Lang.pick(" applied)"," مطبّق)"))
-     .setMessage(log.toString().trim() + Lang.pick("\n\nThe app will monitor drain in upcoming samples and auto-rollback if it does not improve.","\n\nسيراقب التطبيق السحب في العينات القادمة ويتراجع تلقائيًا إذا لم يتحسّن."))
+     .setMessage(log.toString().trim() + Lang.pick("\n\nChanges are serialized with fresh pre/post verification and can be undone anytime.","\n\nالتعديلات متسلسلة مع تحقق مباشر قبل وبعد الكتابة ويمكن التراجع عنها في أي وقت."))
      .setPositiveButton(Lang.pick("OK","تمام"), (d, i) -> draw())
      .show();
    });
-  }).start();
+  });
  }
 
  private void drawAutopilotTab(BatteryInfo.Snapshot snap, List<Model.Point> rows) {
@@ -2556,34 +2651,60 @@ public class Main extends Activity {
   button(wlCard, Lang.pick("Quick whitelist exceptions","قائمة الاستثناءات السريعة (Whitelist)"), WHITE, CARD_ALT, BORDER, this::showWhitelistDialog);
 
   PowerMode.Profile activeProf = PowerMode.of(Saver.activeMode(this));
+  Map<String, String> allPolicies = AppController.getAllPolicies(this);
+  Set<String> wlAdded = AppController.getUserAddedWhitelist(this);
+  Set<String> wlRemoved = AppController.getUserRemovedWhitelist(this);
   Map<String, AdaptiveAi.ActionRecord> aiHist = store.loadAiActions();
-  List<AdaptiveAi.Decision> aiPlan = AdaptiveAi.planWithHibernation(
+  List<AdaptiveAi.Decision> aiPlan = AdaptiveAi.planWithPolicies(
    lastReview, lastStats, lastFgTotals, aiHist,
-   AppController.getUserAddedWhitelist(this), AppController.getUserRemovedWhitelist(this),
+   allPolicies, wlAdded, wlRemoved,
    activeProf, java.lang.System.currentTimeMillis()
   );
-  aiPlan.removeIf(dec->!AppPolicy.canAutoRestrict(dec.pkg,AppController.getAllPolicies(this),AppController.getUserAddedWhitelist(this),AppController.getUserRemovedWhitelist(this)));
   int activeAi = 0, keptAi = 0, rolledAi = 0;
   for (AdaptiveAi.ActionRecord rec : aiHist.values()) {
    if (AdaptiveAi.STATUS_ACTIVE.equals(rec.status)) activeAi++;
    else if (AdaptiveAi.STATUS_KEPT.equals(rec.status)) keptAi++;
    else if (AdaptiveAi.STATUS_ROLLED_BACK.equals(rec.status) || AdaptiveAi.STATUS_USER_BLOCKED.equals(rec.status)) rolledAi++;
   }
+  boolean eStopActive = p.getBoolean("autopilot_stop", false);
   LinearLayout aiCard = card(content, CARD_BG, 14, 12, 10);
-  aiCard.addView(text(Lang.pick("Adaptive AI • Gradual control & auto-rollback","Adaptive AI • التحكّم التدريجي والتراجع التلقائي"), 14, MINT, true, Gravity.START));
+  aiCard.addView(text(Lang.pick("Adaptive AI • Gradual L0–L3 control","Adaptive AI • تحكم تدريجي L0–L3"), 14, MINT, true, Gravity.START));
   TextView aiSummary = text(
-   Lang.pick("Monitoring: ","قيد القياس: ") + activeAi + Lang.pick(" •  Kept (successful): ","  •  مُثبّت (ناجح): ") + keptAi + Lang.pick(" •  Auto-rolled back / excluded: ","  •  تراجع تلقائي/مستثنى: ") + rolledAi
-   + Lang.pick("\nNew safe-restriction candidates: ","\nمرشّحات جديدة للتقييد الآمن: ") + aiPlan.size() + Lang.pick(" apps (outside protected list)"," تطبيق (خارج القائمة المحمية)"),
+   Lang.pick("Monitoring: ","قيد القياس: ") + activeAi + Lang.pick(" •  Kept: ","  •  مُثبّت: ") + keptAi + Lang.pick(" •  Rolled back / excluded: ","  •  تراجع/مستثنى: ") + rolledAi
+   + Lang.pick("\nCandidates: ","\nمرشّحات: ") + aiPlan.size() + Lang.pick(" apps (L1 recommend by default)"," تطبيق (توصية L1 افتراضيًا)")
+   + (eStopActive ? Lang.pick("\n⚠ Emergency Stop active — mutations blocked.","\n⚠ الإيقاف الطارئ نشط — التعديلات متوقفة.") : "")
+   + (!ShizukuBridge.hasShizukuPermission(this) ? Lang.pick("\n• Rootless mode: manual guidance only (no auto bucket edits).","\n• بدون روت: إرشاد يدوي فقط (لا تعديل تلقائي).") : ""),
    12, WHITE, false, Gravity.START
   );
   aiSummary.setPadding(0, dp(5), 0, dp(8));
   aiCard.addView(aiSummary);
   if (!aiPlan.isEmpty()) {
-   button(aiCard, Lang.pick("Apply Adaptive AI plan (","تطبيق خطة Adaptive AI (") + aiPlan.size() + ")", BG_DARK, MINT, 0, ()->{
+   button(aiCard, Lang.pick("Preview & apply plan (","معاينة وتطبيق الخطة (") + aiPlan.size() + ")", BG_DARK, MINT, 0, ()->{
     if(rows.size()<Model.MIN_SAMPLES){msg(Lang.pick("At least 12 samples required before applying plan","يلزم 12 عينة على الأقل قبل تطبيق الخطة"));return;}
-    StringBuilder plan=new StringBuilder(Lang.pick("Notifications for the following apps may be delayed. Review names before confirming.\n","قد تتأخر إشعارات التطبيقات الآتية. راجع الأسماء قبل التأكيد.\n"));
-    for(AdaptiveAi.Decision d:aiPlan)plan.append(d.pkg+" • "+d.reason+"\n");
-    new AlertDialog.Builder(this).setTitle(Lang.pick("Review restrictions","مراجعة القيود")).setMessage(plan).setNegativeButton(Lang.pick("Cancel","إلغاء"),null).setPositiveButton(Lang.pick("Apply","تطبيق"),(d,w)->runAdaptiveAiPlan(aiPlan,rows)).show();
+    if (!ShizukuBridge.hasShizukuPermission(this)) {
+     new AlertDialog.Builder(this)
+      .setTitle(Lang.pick("Rootless mode — manual guidance","الوضع بدون روت — إرشاد يدوي"))
+      .setMessage(AppControlEngine.rootlessAdvice(aiPlan.get(0).pkg))
+      .setPositiveButton(Lang.pick("App Info","معلومات التطبيق"), (d, w) -> launch(AppController.appInfoIntent(aiPlan.get(0).pkg)))
+      .setNegativeButton(Lang.pick("Close","إغلاق"), null).show();
+     return;
+    }
+    StringBuilder plan=new StringBuilder(Lang.pick("Only apps with explicit per-app L2 auth (or separate L3 strong opt-in + ≥2 verified windows) and fresh verified evidence will change. Notifications may be delayed.\n\n",
+     "ستُعدّل فقط التطبيقات ذات التفويض الصريح L2 (أو موافقة L3 المنفصلة + ≥2 فترات موثّقة) وأدلة حديثة موثّقة. قد تتأخر الإشعارات.\n\n"));
+    for(AdaptiveAi.Decision d:aiPlan){
+     int cl = AppControlEngine.fromLegacyActionLevel(d.targetLevel);
+     AppControlEngine.AppAuth au = AppController.getAppAuth(this, d.pkg);
+     plan.append("• ").append(d.pkg).append(" [").append(AppControlEngine.levelLabel(cl))
+      .append(", ").append(au.verifiedRepeatBgCount).append("/2]\n  ").append(d.reason).append("\n");
+    }
+    new AlertDialog.Builder(this).setTitle(Lang.pick("Preview app restrictions","معاينة قيود التطبيقات")).setMessage(plan.toString().trim()).setNegativeButton(Lang.pick("Cancel","إلغاء"),null).setPositiveButton(Lang.pick("Apply","تطبيق"),(d,w)->runAdaptiveAiPlan(aiPlan,rows)).show();
+   });
+  }
+  if (activeAi > 0 || !eStopActive) {
+   button(aiCard, eStopActive ? Lang.pick("Resume (clear Stop)","استئناف (إلغاء الإيقاف)") : Lang.pick("Stop all auto app changes","إيقاف كل تعديلات التطبيقات"), eStopActive ? BG_DARK : WHITE, eStopActive ? MINT : CORAL, BORDER, () -> {
+    p.edit().putBoolean("autopilot_stop", !eStopActive).apply();
+    if (!eStopActive) Saver.resetEvidence();
+    draw();
    });
   }
   if (!aiHist.isEmpty()) {
@@ -2597,16 +2718,20 @@ public class Main extends Activity {
      if (AdaptiveAi.STATUS_ACTIVE.equals(rec.status) || AdaptiveAi.STATUS_KEPT.equals(rec.status)) {
       new AlertDialog.Builder(this)
        .setTitle(rec.pkg)
-       .setMessage(Lang.pick("Restore this app immediately and exclude it from Adaptive AI (e.g., due to delayed notifications)?","هل تريد استرجاع التطبيق فورًا وإضافته لاستثناءات Adaptive AI (مثلًا بسبب تأخر إشعارات)؟"))
-       .setPositiveButton(Lang.pick("Restore & exclude","استرجاع واستثناء"), (d, i) -> {
-        new Thread(()->{
-        if(!AppController.restoreApp(this,rec.pkg,rec.prevBucket,rec.level)){runOnUiIfAlive(()->msg(Lang.pick("Couldn't confirm restoration; check Shizuku and app state","تعذر تأكيد الاسترجاع، راجع Shizuku وحالة التطبيق")));return;}
-        AppController.setUserProtected(this,rec.pkg,true);
-        store.upsertAiAction(new AdaptiveAi.ActionRecord(
-         rec.pkg, rec.level, rec.prevBucket, rec.beforeRate, rec.appliedAt,
-         rec.afterRate, AdaptiveAi.STATUS_USER_BLOCKED, 0, Lang.pick("Rolled back by user","تراجع بطلب المستخدم")
-        ));
-        runOnUiIfAlive(()->{msg(Lang.pick("Restored and excluded","تم الاسترجاع والاستثناء"));draw();});}).start();
+       .setMessage(Lang.pick("Undo and restore this app to its original bucket (" + rec.prevBucket + ") using a fresh check? Manual changes are never overwritten. Also excludes it from Adaptive AI.",
+        "هل تريد التراجع واسترجاع التطبيق لحالته الأصلية (" + rec.prevBucket + ") بعد تحقق مباشر؟ لا تُستبدل التعديلات اليدوية، وسيُستثنى من Adaptive AI."))
+       .setPositiveButton(Lang.pick("Undo & exclude","تراجع واستثناء"), (d, i) -> {
+        final Context appCtx = getApplicationContext();
+        BG_EXECUTOR.execute(() -> {
+         if(!AppController.restoreApp(appCtx,rec.pkg,rec.prevBucket,rec.level)){runOnUiIfAlive(()->msg(Lang.pick("Couldn't confirm restoration (or manual change detected); check Shizuku and app state","تعذر تأكيد الاسترجاع (أو رُصد تعديل يدوي)، راجع Shizuku وحالة التطبيق")));return;}
+         AppController.setUserProtected(appCtx,rec.pkg,true);
+         AppController.setL2Authorized(appCtx,rec.pkg,-1,false);
+         store.upsertAiAction(new AdaptiveAi.ActionRecord(
+          rec.pkg, rec.level, rec.prevBucket, rec.beforeRate, rec.appliedAt,
+          rec.afterRate, AdaptiveAi.STATUS_USER_BLOCKED, 0, Lang.pick("Rolled back by user","تراجع بطلب المستخدم")
+         ));
+         runOnUiIfAlive(()->{msg(Lang.pick("Restored and excluded","تم الاسترجاع والاستثناء"));draw();});
+        });
        })
        .setNegativeButton(Lang.pick("Keep","إبقاء"), null)
        .show();
@@ -2925,19 +3050,75 @@ public class Main extends Activity {
     final String targetPkg = ad.label;
     button(bsCard, line.toString(), prot ? MINT : (ad.wakelockMs >= 600000L ? AMBER : WHITE), CARD_BG, BORDER, () -> {
      if (!isPkg) { msg(Lang.pick("System component (","مكوّن نظام (") + targetPkg + ")"); return; }
+     String cat = AppControlEngine.protectedCategory(targetPkg);
+     boolean shzOk = ShizukuBridge.hasShizukuPermission(this);
+     String dialogMsg = prot
+      ? Lang.pick("App is protected in Smart Whitelist.","التطبيق محمي داخل Smart Whitelist.")
+      : (!cat.isEmpty()
+         ? Lang.pick("Protected category (" + cat + ") — automatic restriction is blocked.","فئة محمية (" + cat + ") — التقييد التلقائي محظور.")
+         : (shzOk
+            ? Lang.pick("Preview before applying reversible L2 Rare restriction (verified fresh).","معاينة قبل تطبيق تقييد L2 Rare القابل للاسترجاع (تحقق مباشر).")
+            : AppControlEngine.rootlessAdvice(targetPkg)));
      AlertDialog.Builder db = new AlertDialog.Builder(this)
       .setTitle(targetPkg)
-      .setMessage(prot ? Lang.pick("App is protected in Smart Whitelist.","التطبيق محمي داخل Smart Whitelist.") : Lang.pick("Choose a control action based on available permissions.","اختر إجراء التحكم حسب الصلاحيات المتاحة."));
+      .setMessage(dialogMsg);
      db.setPositiveButton(Lang.pick("App Info","معلومات التطبيق"), (d, i) -> launch(AppController.appInfoIntent(targetPkg)));
-     if (!prot && ShizukuBridge.hasShizukuPermission(this)) {
-      db.setNeutralButton(Lang.pick("Restrict (Rare)","تقييد (Rare)"), (d, i) -> {
-       new Thread(() -> {
-        String prev = AppController.getStandbyBucket(this, targetPkg);
-        boolean ok = AppController.restrictApp(this, targetPkg, 1,prev);
-        if (ok) store.upsertAiAction(new AdaptiveAi.ActionRecord(targetPkg, 1, prev, Math.max(0, avg24),
-         java.lang.System.currentTimeMillis(), -1, AdaptiveAi.STATUS_ACTIVE, 0, Lang.pick("Manual restriction from BatteryStats","تقييد يدوي من BatteryStats")));
-        runOnUiIfAlive(() -> { msg(ok ? Lang.pick("Restricted and verified ✓","تم التقييد والتحقق ✓") : Lang.pick("Couldn't restrict","تعذّر التقييد")); draw(); });
-       }).start();
+     if (!prot && cat.isEmpty() && shzOk) {
+      db.setNeutralButton(Lang.pick("Preview L2 (Rare)","معاينة L2 (Rare)"), (d, i) -> {
+       final Context appCtx = getApplicationContext();
+       BG_EXECUTOR.execute(() -> {
+        int uid = AppController.resolveSingleAppUid(appCtx, targetPkg);
+        String freshBucket = AppController.getStandbyBucketFresh(appCtx, targetPkg);
+        BatteryInfo.Snapshot curSnap = BatteryInfo.read(appCtx);
+        BatteryStatsParser.Report verifiedStats = Saver.getVerifiedDeltaForApp(targetPkg);
+        BatteryStatsParser.AppDrain vAd = null;
+        if (verifiedStats != null) {
+         for (BatteryStatsParser.AppDrain it : verifiedStats.topApps) {
+          if (targetPkg.equals(it.label)) { vAd = it; break; }
+         }
+        }
+        // Preview assumes L2 auth will be granted on explicit user confirmation below.
+        AppControlEngine.AppAuth existingAuth = AppController.getAppAuth(appCtx, targetPkg);
+        AppControlEngine.AppAuth previewAuth = new AppControlEngine.AppAuth(true, uid, existingAuth.l3OptIn, existingAuth.l3BoundUid, existingAuth.verifiedRepeatBgCount);
+        AppControlEngine.GateInput previewIn = new AppControlEngine.GateInput(
+         targetPkg, AppControlEngine.LEVEL_RARE, p.getBoolean("autopilot_stop", false),
+         curSnap.isChargingOrFull(), Saver.isChargingBoundaryActive(),
+         uid, uid < 0, uid < 0, uid >= 0 ? UidResolver.KIND_APP : UidResolver.KIND_UNKNOWN, uid >= 0 ? 1 : 0,
+         verifiedStats, vAd, Saver.evidenceSnapshotWallMs(), java.lang.System.currentTimeMillis(), EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+         false, previewAuth,
+         AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
+         AppController.collectRuntimeProtected(appCtx), freshBucket, freshBucket, false,
+         Lang.pick("Manual BatteryStats review","مراجعة BatteryStats يدوية")
+        );
+        AppControlEngine.GateResult res = AppControlEngine.evaluateGate(previewIn);
+        String previewText = AppControlEngine.buildPreview(previewIn, res, freshBucket);
+        runOnUiIfAlive(() -> {
+         AlertDialog.Builder pb = new AlertDialog.Builder(this)
+          .setTitle(Lang.pick("Preview: L2 Rare","معاينة: L2 Rare"))
+          .setMessage(previewText)
+          .setNegativeButton(Lang.pick("Cancel","إلغاء"), null);
+         if (res.allowed) {
+          pb.setPositiveButton(Lang.pick("Authorize & Apply","تفويض وتطبيق"), (dd, ww) -> {
+           BG_EXECUTOR.execute(() -> {
+            if (!AppController.setL2Authorized(appCtx, targetPkg, uid, true)) {
+             runOnUiIfAlive(() -> msg(Lang.pick("Failed to persist authorization","تعذّر حفظ التفويض")));
+             return;
+            }
+            AppControlEngine.MutationOutcome out = AppController.applyControlled(appCtx, previewIn, freshBucket);
+            if (out.ok && out.record != null) {
+             store.upsertAiAction(new AdaptiveAi.ActionRecord(
+              targetPkg, 1, out.record.prevBucket, Math.max(0, avg24),
+              java.lang.System.currentTimeMillis(), -1, AdaptiveAi.STATUS_ACTIVE, 0,
+              Lang.pick("Authorized L2 restriction from BatteryStats","تقييد L2 مصرح من BatteryStats")
+             ));
+            }
+            runOnUiIfAlive(() -> { msg(out.message); draw(); });
+           });
+          });
+         }
+         pb.show();
+        });
+       });
       });
      }
      db.setNegativeButton(prot ? Lang.pick("Remove protection","إزالة الحماية") : Lang.pick("Add to protection","إضافة للحماية"), (d, i) -> {
