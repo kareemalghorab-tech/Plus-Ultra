@@ -132,7 +132,7 @@ class AppController {
   if (!isSafePackageName(pkg)) return false;
   SharedPreferences.Editor ed = c.getSharedPreferences(AUTH_PREFS, 0).edit();
   if (authorized) {
-   if (uid < 10000 || uid >= 99000) return false;
+   if (!AppControlEngine.isValidAppUid(uid)) return false;
    ed.putBoolean("l2_auth:" + pkg, true).putInt("l2_uid:" + pkg, uid);
   } else {
    ed.remove("l2_auth:" + pkg).remove("l2_uid:" + pkg);
@@ -146,7 +146,7 @@ class AppController {
   if (!isSafePackageName(pkg)) return false;
   SharedPreferences.Editor ed = c.getSharedPreferences(AUTH_PREFS, 0).edit();
   if (optIn) {
-   if (uid < 10000 || uid >= 99000) return false;
+   if (!AppControlEngine.isValidAppUid(uid)) return false;
    ed.putBoolean("l3_opt_in:" + pkg, true).putInt("l3_uid:" + pkg, uid);
   } else {
    ed.remove("l3_opt_in:" + pkg).remove("l3_uid:" + pkg);
@@ -154,29 +154,60 @@ class AppController {
   return ed.commit();
  }
 
- static boolean recordVerifiedBgEpoch(Context c, String pkg, String epochKey) {
-  if (!isSafePackageName(pkg) || epochKey == null || epochKey.trim().isEmpty()) return false;
+ static boolean recordVerifiedBgEpoch(Context c, String pkg, int uid, String epochKey) {
+  if (!isSafePackageName(pkg) || !AppControlEngine.isValidAppUid(uid)
+      || epochKey == null || epochKey.trim().isEmpty()) return false;
   SharedPreferences sp = c.getSharedPreferences(AUTH_PREFS, 0);
   String k = "bg_epochs:" + pkg;
-  LinkedHashSet<String> set = new LinkedHashSet<>(sp.getStringSet(k, Collections.emptySet()));
-  if (set.contains(epochKey)) return true;
+  String ku = "bg_epochs_uid:" + pkg;
+  int prevUid = sp.getInt(ku, -1);
+  SharedPreferences.Editor ed = sp.edit();
+  LinkedHashSet<String> set;
+  if (prevUid != uid) {
+   // Identity changed (reinstall / new UID): clear stale repeats AND old UID-bound authorizations!
+   set = new LinkedHashSet<>();
+   if (sp.getInt("l2_uid:" + pkg, -1) != uid) {
+    ed.remove("l2_auth:" + pkg).remove("l2_uid:" + pkg);
+   }
+   if (sp.getInt("l3_uid:" + pkg, -1) != uid) {
+    ed.remove("l3_opt_in:" + pkg).remove("l3_uid:" + pkg);
+   }
+  } else {
+   set = new LinkedHashSet<>(sp.getStringSet(k, Collections.emptySet()));
+   if (set.contains(epochKey)) return true;
+  }
   set.add(epochKey);
   while (set.size() > MAX_REPEAT_EPOCHS) {
    Iterator<String> it = set.iterator();
    if (it.hasNext()) { it.next(); it.remove(); }
   }
-  return sp.edit().putStringSet(k, new HashSet<>(set)).commit();
+  return ed.putInt(ku, uid).putStringSet(k, new HashSet<>(set)).commit();
  }
 
  static AppControlEngine.AppAuth getAppAuth(Context c, String pkg) {
-  if (!isSafePackageName(pkg)) return AppControlEngine.AppAuth.none();
+  return getAppAuth(c, pkg, resolveSingleAppUid(c, pkg));
+ }
+
+ static AppControlEngine.AppAuth getAppAuth(Context c, String pkg, int currentUid) {
+  if (!isSafePackageName(pkg) || !AppControlEngine.isValidAppUid(currentUid)) {
+   return AppControlEngine.AppAuth.none();
+  }
   SharedPreferences sp = c.getSharedPreferences(AUTH_PREFS, 0);
   boolean l2 = sp.getBoolean("l2_auth:" + pkg, false);
   int l2Uid = sp.getInt("l2_uid:" + pkg, -1);
   boolean l3 = sp.getBoolean("l3_opt_in:" + pkg, false);
   int l3Uid = sp.getInt("l3_uid:" + pkg, -1);
+  int repUid = sp.getInt("bg_epochs_uid:" + pkg, -1);
   int repeats = sp.getStringSet("bg_epochs:" + pkg, Collections.emptySet()).size();
-  return new AppControlEngine.AppAuth(l2, l2Uid, l3, l3Uid, repeats);
+  // Clear stale identity-bound auth or repeat epochs if UID changed.
+  SharedPreferences.Editor ed = null;
+  if (l2 && l2Uid != currentUid) { ed = (ed == null ? sp.edit() : ed).remove("l2_auth:" + pkg).remove("l2_uid:" + pkg); }
+  if (l3 && l3Uid != currentUid) { ed = (ed == null ? sp.edit() : ed).remove("l3_opt_in:" + pkg).remove("l3_uid:" + pkg); }
+  if (repeats > 0 && repUid != currentUid) { ed = (ed == null ? sp.edit() : ed).remove("bg_epochs:" + pkg).remove("bg_epochs_uid:" + pkg); }
+  if (ed != null) ed.commit();
+  return AppControlEngine.reconcileAuthForUid(
+   new AppControlEngine.AppAuth(l2, l2Uid, l3, l3Uid, repeats), repUid, currentUid
+  );
  }
 
  static boolean isSafePackageName(String pkg) {
@@ -217,7 +248,7 @@ class AppController {
    PackageInfo info = pm.getPackageInfo(pkg, 0);
    if (info.applicationInfo == null || info.sharedUserId != null) return -1;
    int uid = info.applicationInfo.uid;
-   if (uid < 10000 || uid >= 99000) return -1;
+   if (!AppControlEngine.isValidAppUid(uid)) return -1;
    String[] pkgs = pm.getPackagesForUid(uid);
    if (pkgs == null || pkgs.length != 1 || !pkg.equals(pkgs[0])) return -1;
    return uid;
@@ -326,6 +357,10 @@ class AppController {
  private static AppControlEngine.MutationCoordinator newCoordinator(Context c) {
   final Context app = c.getApplicationContext();
   return new AppControlEngine.MutationCoordinator(new AppControlEngine.MutationBackend() {
+   public int resolveCurrentUid(String pkg) {
+    return resolveSingleAppUid(app, pkg);
+   }
+
    public String readBucketFresh(String pkg) {
     return getStandbyBucketFresh(app, pkg);
    }
@@ -361,22 +396,35 @@ class AppController {
    }
 
    public AppControlEngine.GateResult recheckGate(AppControlEngine.GateInput in, String liveFreshBucket) {
-    // Re-read live policies, whitelist, auth, UID, and runtime protections at apply time!
-    int uid = resolveSingleAppUid(app, in.pkg);
-    boolean uidOk = uid >= 10000 && uid < 99000;
-    BatteryInfo.Snapshot snap = BatteryInfo.read(app);
-    boolean charging = snap.isChargingOrFull() || in.charging;
+    // Reacquire ALL live identity, charging/boundary, verified evidence, gen/epoch,
+    // policies, whitelist, auth, and runtime protections immediately before mutation.
+    int freshUid = resolveSingleAppUid(app, in.pkg);
+    boolean uidOk = AppControlEngine.isValidAppUid(freshUid);
+    BatteryInfo.Snapshot freshSnap = BatteryInfo.read(app);
+    boolean freshCharging = freshSnap.isChargingOrFull();
+    boolean freshBoundary = Saver.isChargingBoundaryActive();
+    long freshGen = Saver.evidenceGeneration();
+    long freshSnapWallMs = Saver.evidenceSnapshotWallMs();
+    BatteryStatsParser.Report freshStats = Saver.getVerifiedDeltaForApp(in.pkg);
+    BatteryStatsParser.AppDrain freshDrain = null;
+    if (freshStats != null) {
+     for (BatteryStatsParser.AppDrain d : freshStats.topApps) {
+      if (in.pkg.equals(d.label)) { freshDrain = d; break; }
+     }
+    }
     AppControlEngine.GateInput live = new AppControlEngine.GateInput(
      in.pkg, in.requestedLevel, isEmergencyStop() || in.emergencyStop,
-     charging, in.chargingBoundary,
-     uid, !uidOk || in.sharedUid, !uidOk || in.isSystemUid,
+     freshCharging, freshBoundary,
+     freshUid, !uidOk, !uidOk,
      uidOk ? UidResolver.KIND_APP : UidResolver.KIND_UNKNOWN,
      uidOk ? 1 : 0,
-     in.stats, in.appDrain, in.snapshotWallMs, System.currentTimeMillis(), in.maxEvidenceAgeMs,
-     in.repeatReviewFlag, getAppAuth(app, in.pkg),
+     freshStats, freshDrain, freshSnapWallMs, System.currentTimeMillis(), in.maxEvidenceAgeMs,
+     in.repeatReviewFlag, getAppAuth(app, in.pkg, freshUid),
      getAllPolicies(app), getUserAddedWhitelist(app), getUserRemovedWhitelist(app),
      collectRuntimeProtected(app), in.expectedBucket, liveFreshBucket,
-     in.ownsExistingL2, in.reasonSummary
+     in.ownsExistingL2, in.reasonSummary,
+     in.expectedUid > 0 ? in.expectedUid : in.currentUid,
+     in.expectedEpoch, in.expectedEvidenceGen, freshGen
     );
     return AppControlEngine.evaluateGate(live);
    }
@@ -413,9 +461,11 @@ class AppController {
   if (level != 1 && level != 2) return false;
   int controlLevel = AppControlEngine.fromLegacyActionLevel(level);
   int uid = resolveSingleAppUid(c, pkg);
-  if (uid < 0) return false;
+  if (!AppControlEngine.isValidAppUid(uid)) return false;
   BatteryInfo.Snapshot snap = BatteryInfo.read(c);
   if (snap.isChargingOrFull()) return false;
+  long gen = Saver.evidenceGeneration();
+  String epoch = Saver.evidenceEpoch();
   BatteryStatsParser.Report stats = Saver.getVerifiedDeltaForApp(pkg);
   BatteryStatsParser.AppDrain ad = null;
   if (stats != null) {
@@ -429,32 +479,26 @@ class AppController {
    snap.isChargingOrFull(), Saver.isChargingBoundaryActive(),
    uid, false, false, UidResolver.KIND_APP, 1,
    stats, ad, snapWall, System.currentTimeMillis(), EvidenceValidator.MAX_EVIDENCE_AGE_MS,
-   false, getAppAuth(c, pkg),
+   false, getAppAuth(c, pkg, uid),
    getAllPolicies(c), getUserAddedWhitelist(c), getUserRemovedWhitelist(c),
-   collectRuntimeProtected(c), expected, null, false, ""
+   collectRuntimeProtected(c), expected, null, false, "",
+   uid, epoch, gen, gen
   );
   return applyControlled(c, in, expected).ok;
  }
 
  /**
-  * Safe rollback/restore using fresh cache-bypassed reads and manual-override protection.
-  * Seeds ownership from legacy ai_actions rows when upgrading from pre-3D builds.
+  * Safe rollback/restore using fresh cache-bypassed reads, persisted UID verification,
+  * and manual-override protection. Never synthesizes ownership from current UID for
+  * legacy records without persisted ownership proof.
   */
  static boolean restoreApp(Context c, String pkg, String prevBucket, int level) {
   if (!isSafePackageName(pkg) || !AppControlEngine.isReversibleSourceBucket(prevBucket)) return false;
   synchronized (MUTATION_LOCK) {
    AppControlEngine.OwnershipRecord existing = loadOwnership(c, pkg);
-   if (existing == null) {
-    int controlLevel = AppControlEngine.fromLegacyActionLevel(level);
-    String target = AppControlEngine.bucketForLevel(controlLevel);
-    if (target.isEmpty()) return false;
-    AppControlEngine.OwnershipRecord seeded = new AppControlEngine.OwnershipRecord(
-     pkg, resolveSingleAppUid(c, pkg), prevBucket, target, controlLevel,
-     AppControlEngine.OWN_APPLIED, System.currentTimeMillis(), "legacy_restore"
-    );
-    if (!c.getSharedPreferences(OWN_PREFS, 0).edit().putString(pkg, seeded.encode()).commit()) {
-     return false;
-    }
+   if (existing == null || !AppControlEngine.isValidAppUid(existing.uid)) {
+    DiagLog.record(c.getApplicationContext(), "appctl", "restore_deny " + pkg, false, -1, "no_verified_ownership");
+    return false;
    }
    return newCoordinator(c).rollback(pkg, "restore").ok;
   }
@@ -463,7 +507,7 @@ class AppController {
  /** Recovers pending writes and rollbacks after process death (call off UI thread). */
  static AppControlEngine.RecoveryReport recoverPending(Context c) {
   if (!ShizukuBridge.hasShizukuPermission(c) || !hasPendingOwnership(c)) {
-   return new AppControlEngine.RecoveryReport(0, 0, 0, 0, 0);
+   return new AppControlEngine.RecoveryReport(0, 0, 0, 0, 0, 0);
   }
   synchronized (MUTATION_LOCK) {
    return newCoordinator(c).recoverPending();

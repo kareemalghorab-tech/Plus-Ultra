@@ -67,6 +67,7 @@ public class Phase3DTest {
  }
 
  private static final class FakeBackend implements AppControlEngine.MutationBackend {
+  int liveUid = 10200;
   String liveBucket = "active";
   String staleCachedBucket = "active"; // simulates stale cache that must NEVER be read
   boolean writeShouldSucceed = true;
@@ -75,6 +76,13 @@ public class Phase3DTest {
   boolean emergencyStop = false;
   boolean allowManualOverrideDuringWrite = false;
   String externalBucketAfterWrite = null;
+  boolean reacquireLiveState = false;
+  boolean liveCharging = false;
+  boolean liveBoundary = false;
+  long liveEvidenceGen = 1L;
+  BatteryStatsParser.Report liveStats = null;
+  BatteryStatsParser.AppDrain liveAppDrain = null;
+  AppControlEngine.AppAuth liveAuth = null;
   long now = 1_735_000_000_000L;
   final Map<String, AppControlEngine.OwnershipRecord> ownership = new LinkedHashMap<>();
   final List<String> ops = Collections.synchronizedList(new ArrayList<>());
@@ -84,6 +92,8 @@ public class Phase3DTest {
   final AtomicInteger freshReads = new AtomicInteger();
   final AtomicInteger writes = new AtomicInteger();
   int sleepOnWriteMs = 0;
+
+  public int resolveCurrentUid(String pkg) { return liveUid; }
 
   public String readBucketFresh(String pkg) {
    freshReads.incrementAndGet();
@@ -130,7 +140,22 @@ public class Phase3DTest {
   public boolean isEmergencyStop() { return emergencyStop; }
   public long nowMs() { return now; }
   public AppControlEngine.GateResult recheckGate(AppControlEngine.GateInput input, String liveFreshBucket) {
-   return AppControlEngine.evaluateGate(input.withLiveBucket(liveFreshBucket));
+   if (!reacquireLiveState) {
+    return AppControlEngine.evaluateGate(input.withLiveBucket(liveFreshBucket));
+   }
+   AppControlEngine.GateInput fresh = new AppControlEngine.GateInput(
+    input.pkg, input.requestedLevel, emergencyStop || input.emergencyStop,
+    liveCharging, liveBoundary,
+    liveUid, !AppControlEngine.isValidAppUid(liveUid), !AppControlEngine.isValidAppUid(liveUid),
+    AppControlEngine.isValidAppUid(liveUid) ? UidResolver.KIND_APP : UidResolver.KIND_UNKNOWN,
+    AppControlEngine.isValidAppUid(liveUid) ? 1 : 0,
+    liveStats, liveAppDrain, input.snapshotWallMs, now, input.maxEvidenceAgeMs,
+    input.repeatReviewFlag, liveAuth != null ? liveAuth : input.auth,
+    input.userPolicies, input.wlAdded, input.wlRemoved, input.runtime,
+    input.expectedBucket, liveFreshBucket, input.ownsExistingL2, input.reasonSummary,
+    input.expectedUid, input.expectedEpoch, input.expectedEvidenceGen, liveEvidenceGen
+   );
+   return AppControlEngine.evaluateGate(fresh);
   }
   public void onRecoveredApplied(AppControlEngine.OwnershipRecord rec) { recovered.add(rec); }
   public void onLog(String action, boolean ok, String detail) { ops.add("log:" + action + ":" + ok); }
@@ -146,6 +171,9 @@ public class Phase3DTest {
   testConcurrentSerializationAndL2ToL3Escalation();
   testAdaptiveAiMl07AndAutopilotSeparation();
   testCodecPreviewAndRootlessAdvice();
+  testUidNormalizationAppDrainAndAuthBinding();
+  testRollbackAndRecoveryUidMismatchZeroWrites();
+  testStaleDialogAcrossChargeResetEpochAndReinstall();
   System.out.println("Phase3DTest OK (" + passed + " checks)");
  }
 
@@ -444,5 +472,204 @@ public class Phase3DTest {
   ok(preview.contains("com.example.heavy") && preview.contains("active") && preview.contains("rare"), "EN/AR preview contains transition");
   String advice = AppControlEngine.rootlessAdvice("com.example.heavy");
   ok(advice.contains("Shizuku") && (advice.contains("App Info") || advice.contains("معلومات التطبيق")), "EN/AR rootless advice clear");
+ }
+
+ private static void testUidNormalizationAppDrainAndAuthBinding() {
+  ok(AppControlEngine.normalizeAppUid("u0a200") == 10200, "u0a200 -> 10200");
+  ok(AppControlEngine.normalizeAppUid("u10a200") == 1010200, "u10a200 -> 1010200");
+  ok(AppControlEngine.normalizeAppUid("10200") == 10200, "10200 -> 10200");
+  ok(AppControlEngine.normalizeAppUid("u0a0") == 10000, "u0a0 -> 10000");
+  ok(AppControlEngine.normalizeAppUid("u0a9999") == 19999, "u0a9999 -> 19999");
+  ok(AppControlEngine.normalizeAppUid("u0a10000") == -1, "out-of-range u0a10000 -> -1");
+  ok(AppControlEngine.normalizeAppUid("u0s1000") == -1, "system u0s1000 -> -1");
+  ok(AppControlEngine.normalizeAppUid("u0i1") == -1, "isolated u0i1 -> -1");
+  ok(AppControlEngine.normalizeAppUid("0") == -1, "root 0 -> -1");
+  ok(AppControlEngine.normalizeAppUid("1000") == -1, "system 1000 -> -1");
+  ok(AppControlEngine.normalizeAppUid("99100") == -1, "isolated 99100 -> -1");
+  ok(AppControlEngine.normalizeAppUid("") == -1 && AppControlEngine.normalizeAppUid(null) == -1 && AppControlEngine.normalizeAppUid("bad") == -1, "invalid UIDs -> -1");
+
+  String pkg = "com.example.heavy";
+  BatteryStatsParser.AppDrain good = eligibleApp(pkg, 30.0, 12 * 60_000L, 45, 0.90);
+  ok(AppControlEngine.appDrainMatchesPackageAndUid(good, pkg, 10200), "matching u0a200 & pkg passes");
+  ok(!AppControlEngine.appDrainMatchesPackageAndUid(good, pkg, 10201), "mismatched currentUid rejected");
+  ok(!AppControlEngine.appDrainMatchesPackageAndUid(good, "com.other.app", 10200), "mismatched pkg rejected");
+
+  BatteryStatsParser.AppDrain multi = new BatteryStatsParser.AppDrain("u0a200", pkg, 30.0, false, true, "high", "",
+   Arrays.asList(pkg, "com.shared.other"), true, UidResolver.KIND_APP, 0.90);
+  ok(!AppControlEngine.appDrainMatchesPackageAndUid(multi, pkg, 10200), "multi-package AppDrain rejected");
+
+  // Unbound L2/L3 auth (boundUid <= 0) strictly rejected!
+  BatteryStatsParser.Report r = verifiedReport(45 * 60_000L, false, "ep1", true, good);
+  AppControlEngine.AppAuth unboundL2 = new AppControlEngine.AppAuth(true, -1, false, -1, 2);
+  AppControlEngine.AppAuth unboundL3 = new AppControlEngine.AppAuth(true, 10200, true, 0, 2);
+  ok("identity_changed".equals(AppControlEngine.evaluateGate(baseInput(pkg, 2, unboundL2, r, good, "active", "active")).reasonCode), "unbound L2 auth rejected");
+  ok("identity_changed".equals(AppControlEngine.evaluateGate(baseInput(pkg, 3, unboundL3, r, good, "active", "active")).reasonCode), "unbound L3 auth rejected");
+
+  // Wrong normalized UID in AppDrain rejected at gate!
+  BatteryStatsParser.AppDrain wrongUidDrain = new BatteryStatsParser.AppDrain("u0a201", pkg, 30.0, false, true, "high", "",
+   Collections.singletonList(pkg), false, UidResolver.KIND_APP, 0.90);
+  wrongUidDrain.energyState = BatteryStatsParser.METRIC_VALID_POS;
+  wrongUidDrain.wakelockMs = 12 * 60_000L;
+  wrongUidDrain.wakelockState = BatteryStatsParser.METRIC_VALID_POS;
+  wrongUidDrain.backgroundEvidence = true;
+  AppControlEngine.AppAuth auth = new AppControlEngine.AppAuth(true, 10200, true, 10200, 3);
+  ok("evidence_uid_mismatch".equals(AppControlEngine.evaluateGate(baseInput(pkg, 2, auth, verifiedReport(45 * 60_000L, false, "ep1", true, wrongUidDrain), wrongUidDrain, "active", "active")).reasonCode),
+   "mismatched AppDrain UID rejected");
+
+  // reconcileAuthForUid clears L2, L3, and repeated evidence on UID change!
+  AppControlEngine.AppAuth same = AppControlEngine.reconcileAuthForUid(auth, 10200, 10200);
+  ok(same.l2Authorized && same.l3OptIn && same.verifiedRepeatBgCount == 3, "same UID keeps auth & repeats");
+  AppControlEngine.AppAuth changed = AppControlEngine.reconcileAuthForUid(auth, 10200, 10201);
+  ok(!changed.l2Authorized && !changed.l3OptIn && changed.verifiedRepeatBgCount == 0, "changed UID clears auth & repeats");
+ }
+
+ private static void testRollbackAndRecoveryUidMismatchZeroWrites() {
+  String pkg = "com.example.heavy";
+  // 1) Rollback with legacy invalid rec.uid=-1 -> zero writes!
+  FakeBackend fbLegacy = new FakeBackend();
+  fbLegacy.liveUid = 10200;
+  fbLegacy.liveBucket = "rare";
+  fbLegacy.ownership.put(pkg, new AppControlEngine.OwnershipRecord(pkg, -1, "active", "rare", 2, AppControlEngine.OWN_APPLIED, 1000L, "legacy"));
+  AppControlEngine.MutationOutcome oLegacy = new AppControlEngine.MutationCoordinator(fbLegacy).rollback(pkg, "undo");
+  ok(!oLegacy.ok && "identity_mismatch".equals(oLegacy.code) && fbLegacy.writes.get() == 0,
+   "rollback refuses legacy record without valid rec.uid (0 writes)");
+
+  // 2) Rollback with removed app (liveUid=-1) -> zero writes!
+  FakeBackend fbRemoved = new FakeBackend();
+  fbRemoved.liveUid = -1;
+  fbRemoved.liveBucket = "rare";
+  fbRemoved.ownership.put(pkg, new AppControlEngine.OwnershipRecord(pkg, 10200, "active", "rare", 2, AppControlEngine.OWN_APPLIED, 1000L, "wl"));
+  AppControlEngine.MutationOutcome oRem = new AppControlEngine.MutationCoordinator(fbRemoved).rollback(pkg, "undo");
+  ok(!oRem.ok && "identity_mismatch".equals(oRem.code) && fbRemoved.writes.get() == 0,
+   "rollback refuses removed/shared/unknown app (0 writes)");
+
+  // 3) Rollback with reinstalled app (rec.uid=10200, liveUid=10201) -> zero writes!
+  FakeBackend fbReinst = new FakeBackend();
+  fbReinst.liveUid = 10201;
+  fbReinst.liveBucket = "rare";
+  fbReinst.ownership.put(pkg, new AppControlEngine.OwnershipRecord(pkg, 10200, "active", "rare", 2, AppControlEngine.OWN_APPLIED, 1000L, "wl"));
+  AppControlEngine.MutationOutcome oRe = new AppControlEngine.MutationCoordinator(fbReinst).rollback(pkg, "undo");
+  ok(!oRe.ok && "identity_mismatch".equals(oRe.code) && fbReinst.writes.get() == 0,
+   "rollback refuses reinstalled app with new UID (0 writes)");
+
+  // 4) Valid rollback for legitimately owned same UID AFTER revoking auth & enabling emergency stop -> SUCCEEDS!
+  FakeBackend fbValid = new FakeBackend();
+  fbValid.liveUid = 10200;
+  fbValid.liveBucket = "rare";
+  fbValid.emergencyStop = true;
+  fbValid.liveAuth = AppControlEngine.AppAuth.none(); // auth revoked!
+  fbValid.ownership.put(pkg, new AppControlEngine.OwnershipRecord(pkg, 10200, "active", "rare", 2, AppControlEngine.OWN_APPLIED, 1000L, "wl"));
+  AppControlEngine.MutationOutcome oOk = new AppControlEngine.MutationCoordinator(fbValid).rollback(pkg, "user_undo");
+  ok(oOk.ok && "restored".equals(oOk.code) && "active".equals(fbValid.liveBucket) && fbValid.writes.get() == 1 && fbValid.freshReads.get() == 2,
+   "valid rollback succeeds for same UID even after auth revoked & emergency stop");
+
+  // 5) recoverPending: pending_write with mismatched UID -> ZERO writes, NO recovery adoption!
+  FakeBackend fbRecPw = new FakeBackend();
+  fbRecPw.liveUid = 10201;
+  fbRecPw.liveBucket = "rare";
+  fbRecPw.ownership.put(pkg, new AppControlEngine.OwnershipRecord(pkg, 10200, "active", "rare", 2, AppControlEngine.OWN_PENDING_WRITE, 1000L, "wl"));
+  AppControlEngine.RecoveryReport repPw = new AppControlEngine.MutationCoordinator(fbRecPw).recoverPending();
+  ok(repPw.identityMismatches == 1 && repPw.promotedApplied == 0 && fbRecPw.recovered.isEmpty() && fbRecPw.writes.get() == 0
+   && AppControlEngine.OWN_IDENTITY_MISMATCH.equals(fbRecPw.ownership.get(pkg).state),
+   "recoverPending blocks pending_write adoption on UID mismatch (0 writes, 0 adopted)");
+
+  // 6) recoverPending: pending_rollback with removed app (liveUid=-1) -> ZERO writes!
+  FakeBackend fbRecPr = new FakeBackend();
+  fbRecPr.liveUid = -1;
+  fbRecPr.liveBucket = "rare";
+  fbRecPr.ownership.put(pkg, new AppControlEngine.OwnershipRecord(pkg, 10200, "active", "rare", 2, AppControlEngine.OWN_PENDING_ROLLBACK, 1000L, "wl"));
+  AppControlEngine.RecoveryReport repPr = new AppControlEngine.MutationCoordinator(fbRecPr).recoverPending();
+  ok(repPr.identityMismatches == 1 && repPr.restored == 0 && fbRecPr.writes.get() == 0,
+   "recoverPending blocks pending_rollback on removed app (0 writes)");
+
+  // 7) recoverPending: pending_rollback with legacy invalid rec.uid=-1 -> ZERO writes!
+  FakeBackend fbRecLeg = new FakeBackend();
+  fbRecLeg.liveUid = 10200;
+  fbRecLeg.liveBucket = "rare";
+  fbRecLeg.ownership.put(pkg, new AppControlEngine.OwnershipRecord(pkg, -1, "active", "rare", 2, AppControlEngine.OWN_PENDING_ROLLBACK, 1000L, "legacy"));
+  AppControlEngine.RecoveryReport repLeg = new AppControlEngine.MutationCoordinator(fbRecLeg).recoverPending();
+  ok(repLeg.identityMismatches == 1 && repLeg.restored == 0 && fbRecLeg.writes.get() == 0,
+   "recoverPending blocks pending_rollback on legacy missing UID (0 writes)");
+ }
+
+ private static void testStaleDialogAcrossChargeResetEpochAndReinstall() {
+  String pkg = "com.example.heavy";
+  long now = 1_735_000_000_000L;
+  BatteryStatsParser.AppDrain ad = eligibleApp(pkg, 30.0, 12 * 60_000L, 45, 0.90);
+  BatteryStatsParser.Report ep1 = verifiedReport(45 * 60_000L, false, "ep1", true, ad);
+  BatteryStatsParser.Report ep2 = verifiedReport(45 * 60_000L, false, "ep2", true, ad);
+  AppControlEngine.AppAuth auth = new AppControlEngine.AppAuth(true, 10200, true, 10200, 2);
+
+  AppControlEngine.GateInput preview = new AppControlEngine.GateInput(
+   pkg, AppControlEngine.LEVEL_RARE, false, false, false,
+   10200, false, false, UidResolver.KIND_APP, 1,
+   ep1, ad, now - 60_000L, now, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+   false, auth, Collections.emptyMap(), Collections.emptySet(), Collections.emptySet(),
+   AppControlEngine.RuntimeProtected.empty(), "active", "active", false, "wl",
+   10200, "ep1", 1L, 1L
+  );
+
+  // 1) Intervening charge/unplug sets chargingBoundary=true & clears stats -> 0 writes!
+  FakeBackend fbChg = new FakeBackend();
+  fbChg.reacquireLiveState = true;
+  fbChg.liveBoundary = true;
+  fbChg.liveStats = null;
+  fbChg.liveAppDrain = null;
+  fbChg.liveEvidenceGen = 2L;
+  AppControlEngine.MutationOutcome oChg = new AppControlEngine.MutationCoordinator(fbChg).apply(preview, "active");
+  ok(!oChg.ok && "charging_boundary".equals(oChg.code) && fbChg.writes.get() == 0,
+   "stale dialog rejected across intervening charge/unplug (0 writes)");
+
+  // 2) Intervening evidence reset bumps generation even if epoch string matches -> 0 writes!
+  FakeBackend fbReset = new FakeBackend();
+  fbReset.reacquireLiveState = true;
+  fbReset.liveStats = ep1;
+  fbReset.liveAppDrain = ad;
+  fbReset.liveEvidenceGen = 2L;
+  AppControlEngine.MutationOutcome oRst = new AppControlEngine.MutationCoordinator(fbReset).apply(preview, "active");
+  ok(!oRst.ok && "evidence_reset".equals(oRst.code) && fbReset.writes.get() == 0,
+   "stale dialog rejected across evidence reset (0 writes)");
+
+  // 3) Intervening epoch change -> 0 writes!
+  FakeBackend fbEp = new FakeBackend();
+  fbEp.reacquireLiveState = true;
+  fbEp.liveStats = ep2;
+  fbEp.liveAppDrain = ad;
+  fbEp.liveEvidenceGen = 1L;
+  AppControlEngine.MutationOutcome oEp = new AppControlEngine.MutationCoordinator(fbEp).apply(preview, "active");
+  ok(!oEp.ok && "epoch_changed".equals(oEp.code) && fbEp.writes.get() == 0,
+   "stale dialog rejected across epoch change (0 writes)");
+
+  // 4) Intervening app reinstall (new UID 10201) -> 0 writes!
+  FakeBackend fbUid = new FakeBackend();
+  fbUid.reacquireLiveState = true;
+  fbUid.liveUid = 10201;
+  fbUid.liveStats = ep1;
+  fbUid.liveAppDrain = ad;
+  fbUid.liveEvidenceGen = 1L;
+  AppControlEngine.MutationOutcome oUid = new AppControlEngine.MutationCoordinator(fbUid).apply(preview, "active");
+  ok(!oUid.ok && "identity_changed".equals(oUid.code) && fbUid.writes.get() == 0,
+   "stale dialog rejected across reinstall/UID change (0 writes)");
+
+  // 5) Existing ownership record for old UID 10200 refuses escalation by new UID 10201 -> 0 writes!
+  FakeBackend fbEsc = new FakeBackend();
+  fbEsc.reacquireLiveState = true;
+  fbEsc.liveUid = 10201;
+  fbEsc.liveBucket = "rare";
+  fbEsc.liveStats = ep1;
+  fbEsc.liveAppDrain = ad;
+  fbEsc.ownership.put(pkg, new AppControlEngine.OwnershipRecord(pkg, 10200, "active", "rare", 2, AppControlEngine.OWN_APPLIED, 1000L, "wl"));
+  AppControlEngine.GateInput escIn = new AppControlEngine.GateInput(
+   pkg, AppControlEngine.LEVEL_RESTRICTED, false, false, false,
+   10201, false, false, UidResolver.KIND_APP, 1,
+   ep1, ad, now - 60_000L, now, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+   false, new AppControlEngine.AppAuth(true, 10201, true, 10201, 3),
+   Collections.emptyMap(), Collections.emptySet(), Collections.emptySet(),
+   AppControlEngine.RuntimeProtected.empty(), "rare", "rare", true, "wl",
+   10201, "ep1", 1L, 1L
+  );
+  AppControlEngine.MutationOutcome oEsc = new AppControlEngine.MutationCoordinator(fbEsc).apply(escIn, "rare");
+  ok(!oEsc.ok && "identity_mismatch".equals(oEsc.code) && fbEsc.writes.get() == 0,
+   "existing ownership UID mismatch blocks escalation (0 writes)");
  }
 }

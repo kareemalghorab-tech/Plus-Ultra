@@ -109,6 +109,12 @@
 - **EN/AR UI ([`Main.java`](Main.java)):** Per-app L2/L3 toggles with UID binding & repeat count, EN/AR preview before apply, Stop & safe Undo controls, rootless manual App Info guidance, and one-shot `recoverPending()` on resume via `BG_EXECUTOR`.
 - **Tests ([`Phase3DTest.java`](Phase3DTest.java), [`test_android/Phase3DAndroidTest.java`](test_android/Phase3DAndroidTest.java)):** Added comprehensive pure-Java EN/AR and Android-helper suites covering all gates, fresh reads, failed writes, persist failures, recovery, manual overrides, concurrency, `BUG-12`, `ML-07`, and `AutopilotEngine` L2 vs L3.
 
+### Phase 3D.1 — Strict UID Identity & Live Evidence Reacquisition (`feat/phase3d-app-control`, PR #6)
+
+- **Ownership UID verification & no legacy synthesis ([`AppControlEngine.java`](AppControlEngine.java), [`AppController.java`](AppController.java)):** `rollback()` and `recoverPending()` verify `rec.uid` against current installed single-app UID before any mutation or recovery adoption (zero writes on removed/reinstalled/shared/legacy UIDs; marks `OWN_IDENTITY_MISMATCH`). Removed legacy ownership synthesis in `restoreApp()`. Same-UID rollback stays allowed after auth revocation or Emergency Stop.
+- **Normalized `AppDrain` & UID-bound repeats:** Added `normalizeAppUid()` (multi-user safe), `appDrainMatchesPackageAndUid()`, strict positive UID binding on L2/L3 auth, and `bg_epochs_uid:<pkg>` clearing stale repeats & auth on UID change.
+- **Fresh apply-time reacquisition ([`EvidenceValidator.java`](EvidenceValidator.java), [`Saver.java`](Saver.java), [`Main.java`](Main.java)):** Added monotonic `evidenceGeneration()`; `recheckGate()` reacquires live UID, charging/boundary, verified evidence, epoch, generation, auth, policies, and runtime protections instead of reusing preview inputs.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.

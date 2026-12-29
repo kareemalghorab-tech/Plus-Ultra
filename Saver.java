@@ -128,6 +128,8 @@ class Saver {
   return null;
  }
  static long evidenceSnapshotWallMs() { return EVIDENCE.lastDeltaEndWallMs(); }
+ static long evidenceGeneration() { return EVIDENCE.evidenceGeneration(); }
+ static String evidenceEpoch() { return EVIDENCE.currentEpoch(); }
  static boolean isChargingBoundaryActive() { return EVIDENCE.isChargingBoundary(); }
  static void recordVerifiedBgEpochs(Context c) {
   if (c == null) return;
@@ -140,9 +142,11 @@ class Saver {
   if (d == null || !d.deltaVerified || d.epoch == null || d.epoch.isEmpty()) return;
   String windowKey = d.epoch + ":" + (EVIDENCE.lastDeltaEndWallMs() / 3_600_000L);
   for (BatteryStatsParser.AppDrain a : d.topApps) {
-   if (EvidenceValidator.isEligibleForAutoAction(a) && AppControlEngine.hasPerUidBackgroundEvidence(a, false)) {
-    AppController.recordVerifiedBgEpoch(c, a.label, windowKey);
-   }
+   if (!EvidenceValidator.isEligibleForAutoAction(a) || !AppControlEngine.hasPerUidBackgroundEvidence(a, false)) continue;
+   int uid = AppController.resolveSingleAppUid(c, a.label);
+   if (!AppControlEngine.isValidAppUid(uid)) continue;
+   if (!AppControlEngine.appDrainMatchesPackageAndUid(a, a.label, uid)) continue;
+   AppController.recordVerifiedBgEpoch(c, a.label, uid, windowKey);
   }
  }
  static BatteryStatsParser.Report getCachedStats() { return EVIDENCE.displayStats(); }

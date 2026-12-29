@@ -35,6 +35,7 @@ final class AppControlEngine {
  static final String OWN_PENDING_ROLLBACK = "pending_rollback";
  static final String OWN_ROLLBACK_FAILED = "rollback_failed";
  static final String OWN_MANUAL_CONFLICT = "manual_conflict";
+ static final String OWN_IDENTITY_MISMATCH = "identity_mismatch";
 
  static final Set<String> REVERSIBLE_SOURCE_BUCKETS = Collections.unmodifiableSet(
   new HashSet<>(Arrays.asList("active", "working_set", "frequent"))
@@ -80,6 +81,67 @@ final class AppControlEngine {
 
  static boolean isReversibleSourceBucket(String bucket) {
   return bucket != null && REVERSIBLE_SOURCE_BUCKETS.contains(bucket);
+ }
+
+ /** Returns true iff uid is a valid non-system, non-isolated Android app UID (including multi-user profiles). */
+ static boolean isValidAppUid(int uid) {
+  if (uid < 10000) return false;
+  int appId = uid % 100000;
+  return appId >= 10000 && appId <= 19999;
+ }
+
+ /**
+  * Normalizes BatteryStats UID strings ("u0a200", "u10a200", "10200") to integer Android UIDs.
+  * Returns -1 for root, system, isolated, unknown, negative, or out-of-range UIDs.
+  */
+ static int normalizeAppUid(String rawUid) {
+  if (rawUid == null) return -1;
+  String u = rawUid.trim();
+  if (u.isEmpty()) return -1;
+  if (u.matches("^u\\d+a\\d+$")) {
+   int aIdx = u.indexOf('a');
+   try {
+    int userId = Integer.parseInt(u.substring(1, aIdx));
+    int appOffset = Integer.parseInt(u.substring(aIdx + 1));
+    if (userId < 0 || userId > 1000 || appOffset < 0 || appOffset > 9999) return -1;
+    int uid = userId * 100000 + 10000 + appOffset;
+    return isValidAppUid(uid) ? uid : -1;
+   } catch (NumberFormatException ignored) {
+    return -1;
+   }
+  }
+  if (u.matches("^\\d+$")) {
+   try {
+    int uid = Integer.parseInt(u);
+    return isValidAppUid(uid) ? uid : -1;
+   } catch (NumberFormatException ignored) {
+    return -1;
+   }
+  }
+  return -1;
+ }
+
+ /** Verifies normalized AppDrain UID and single-package ownership match the target package and UID. */
+ static boolean appDrainMatchesPackageAndUid(BatteryStatsParser.AppDrain a, String pkg, int expectedUid) {
+  if (a == null || !isSafePackageName(pkg) || !isValidAppUid(expectedUid)) return false;
+  int normUid = normalizeAppUid(a.uid);
+  if (normUid != expectedUid) return false;
+  if (a.packages != null && !a.packages.isEmpty()) {
+   if (a.packages.size() != 1 || !pkg.equals(a.packages.get(0))) return false;
+  } else if (!pkg.equals(a.label)) {
+   return false;
+  }
+  return a.label == null || a.label.isEmpty() || pkg.equals(a.label)
+   || (a.packages != null && a.packages.size() == 1 && pkg.equals(a.packages.get(0)));
+ }
+
+ /** Drops stale UID-bound authorizations and repeat evidence when package UID changes. */
+ static AppAuth reconcileAuthForUid(AppAuth auth, int repeatsBoundUid, int currentUid) {
+  if (auth == null || !isValidAppUid(currentUid)) return AppAuth.none();
+  boolean l2Ok = auth.l2Authorized && auth.l2BoundUid == currentUid;
+  boolean l3Ok = auth.l3OptIn && auth.l3BoundUid == currentUid;
+  int repeats = (repeatsBoundUid == currentUid) ? auth.verifiedRepeatBgCount : 0;
+  return new AppAuth(l2Ok, l2Ok ? currentUid : -1, l3Ok, l3Ok ? currentUid : -1, repeats);
  }
 
  /** Runtime-detected active and role-critical packages. */
@@ -329,6 +391,10 @@ final class AppControlEngine {
   final String liveBucket;     // nullable during preview
   final boolean ownsExistingL2; // true when escalating our own L2 "rare" to L3 "restricted"
   final String reasonSummary;
+  final int expectedUid;            // >0 when captured at preview/plan time
+  final String expectedEpoch;       // non-empty when captured at preview/plan time
+  final long expectedEvidenceGen;   // >0 when captured at preview/plan time
+  final long actualEvidenceGen;     // >0 when supplied at apply time
 
   GateInput(String pkg, int requestedLevel, boolean emergencyStop, boolean charging, boolean chargingBoundary,
             int currentUid, boolean sharedUid, boolean isSystemUid, int uidKind, int uidPackageCount,
@@ -338,6 +404,22 @@ final class AppControlEngine {
             Map<String, String> userPolicies, Set<String> wlAdded, Set<String> wlRemoved,
             RuntimeProtected runtime, String expectedBucket, String liveBucket,
             boolean ownsExistingL2, String reasonSummary) {
+   this(pkg, requestedLevel, emergencyStop, charging, chargingBoundary,
+    currentUid, sharedUid, isSystemUid, uidKind, uidPackageCount, stats, appDrain,
+    snapshotWallMs, nowWallMs, maxEvidenceAgeMs, repeatReviewFlag, auth,
+    userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, liveBucket,
+    ownsExistingL2, reasonSummary, -1, "", 0L, 0L);
+  }
+
+  GateInput(String pkg, int requestedLevel, boolean emergencyStop, boolean charging, boolean chargingBoundary,
+            int currentUid, boolean sharedUid, boolean isSystemUid, int uidKind, int uidPackageCount,
+            BatteryStatsParser.Report stats, BatteryStatsParser.AppDrain appDrain,
+            long snapshotWallMs, long nowWallMs, long maxEvidenceAgeMs,
+            boolean repeatReviewFlag, AppAuth auth,
+            Map<String, String> userPolicies, Set<String> wlAdded, Set<String> wlRemoved,
+            RuntimeProtected runtime, String expectedBucket, String liveBucket,
+            boolean ownsExistingL2, String reasonSummary,
+            int expectedUid, String expectedEpoch, long expectedEvidenceGen, long actualEvidenceGen) {
    this.pkg = pkg;
    this.requestedLevel = requestedLevel;
    this.emergencyStop = emergencyStop;
@@ -363,13 +445,18 @@ final class AppControlEngine {
    this.liveBucket = liveBucket;
    this.ownsExistingL2 = ownsExistingL2;
    this.reasonSummary = reasonSummary == null ? "" : reasonSummary;
+   this.expectedUid = expectedUid;
+   this.expectedEpoch = expectedEpoch == null ? "" : expectedEpoch;
+   this.expectedEvidenceGen = expectedEvidenceGen;
+   this.actualEvidenceGen = actualEvidenceGen;
   }
 
   GateInput withLiveBucket(String freshBucket) {
    return new GateInput(pkg, requestedLevel, emergencyStop, charging, chargingBoundary,
     currentUid, sharedUid, isSystemUid, uidKind, uidPackageCount, stats, appDrain,
     snapshotWallMs, nowWallMs, maxEvidenceAgeMs, repeatReviewFlag, auth,
-    userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, freshBucket, ownsExistingL2, reasonSummary);
+    userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, freshBucket, ownsExistingL2, reasonSummary,
+    expectedUid, expectedEpoch, expectedEvidenceGen, actualEvidenceGen);
   }
  }
 
@@ -437,11 +524,19 @@ final class AppControlEngine {
    return deny(in.requestedLevel, LEVEL_RECOMMEND, "charging_boundary",
     Lang.pick("Paused during charging or charging boundary.", "متوقف أثناء الشحن أو حدود الشحن."));
   }
-  // Strict single-app UID identity check.
-  if (in.currentUid < 10000 || in.currentUid >= 99000 || in.sharedUid || in.isSystemUid
+  // Strict single-app UID identity check (supports multi-user profiles).
+  if (!isValidAppUid(in.currentUid) || in.sharedUid || in.isSystemUid
       || in.uidKind != UidResolver.KIND_APP || in.uidPackageCount != 1) {
    return deny(in.requestedLevel, LEVEL_OBSERVE, "shared_or_system_uid",
     Lang.pick("Blocked: shared, system, isolated, or ambiguous UID.", "محظور: UID مشترك أو للنظام أو معزول أو غير واضح."));
+  }
+  if (in.expectedUid > 0 && in.expectedUid != in.currentUid) {
+   return deny(in.requestedLevel, LEVEL_RECOMMEND, "identity_changed",
+    Lang.pick("App UID changed since preview/plan — aborted safely.", "تغيّر UID الخاص بالتطبيق منذ المعاينة — تم الإلغاء بأمان."));
+  }
+  if (in.expectedEvidenceGen > 0L && in.actualEvidenceGen > 0L && in.expectedEvidenceGen != in.actualEvidenceGen) {
+   return deny(in.requestedLevel, LEVEL_RECOMMEND, "evidence_reset",
+    Lang.pick("Evidence changed or reset since preview — re-review required.", "تغيّرت الأدلة أو أُعيد ضبطها منذ المعاينة — يلزم إعادة المراجعة."));
   }
   // Evidence validity checks.
   if (in.stats == null || !in.stats.hasData()) {
@@ -456,6 +551,10 @@ final class AppControlEngine {
    return deny(in.requestedLevel, LEVEL_RECOMMEND, "unverified_epoch",
     EvidenceValidator.reasonText("unverified_epoch"));
   }
+  if (!in.expectedEpoch.isEmpty() && !in.expectedEpoch.equals(in.stats.epoch)) {
+   return deny(in.requestedLevel, LEVEL_RECOMMEND, "epoch_changed",
+    EvidenceValidator.reasonText("epoch_changed"));
+  }
   if (in.snapshotWallMs > 0L && in.nowWallMs > 0L
       && IntervalEngine.isSnapshotStale(in.snapshotWallMs, in.nowWallMs, in.maxEvidenceAgeMs)) {
    return deny(in.requestedLevel, LEVEL_RECOMMEND, "stale_evidence",
@@ -469,6 +568,10 @@ final class AppControlEngine {
    return deny(in.requestedLevel, LEVEL_RECOMMEND, "missing_app",
     Lang.pick("Target app missing from verified delta.", "التطبيق غير موجود في الفرق الموثّق."));
   }
+  if (!appDrainMatchesPackageAndUid(in.appDrain, in.pkg, in.currentUid)) {
+   return deny(in.requestedLevel, LEVEL_RECOMMEND, "evidence_uid_mismatch",
+    Lang.pick("Evidence UID/package does not match current installed app.", "UID/اسم التطبيق في الأدلة لا يطابق التطبيق المثبّت حاليًا."));
+  }
   EvidenceValidator.Result ar = EvidenceValidator.validateAppForAuto(in.appDrain);
   if (!ar.eligible) {
    // Keeps single-package wakelock-only attribution (0.35) strictly at L1 recommendation.
@@ -479,27 +582,27 @@ final class AppControlEngine {
     Lang.pick("No verified per-UID background evidence (cumulative mAh alone is insufficient).", "لا توجد أدلة استنزاف خلفية موثّقة لكل UID (mAh التراكمي وحده لا يكفي)."));
   }
 
-  // Authorization checks (UID-bound).
+  // Authorization checks (strict positive UID binding — never accept unbound <= 0 auth).
   if (in.requestedLevel == LEVEL_RARE) {
    if (!in.auth.l2Authorized) {
     return deny(LEVEL_RARE, LEVEL_RECOMMEND, "missing_l2_auth",
      Lang.pick("Explicit per-app L2 authorization required before setting Rare.", "يلزم تفويض صريح لكل تطبيق قبل تطبيق Rare (L2)."));
    }
-   if (in.auth.l2BoundUid > 0 && in.auth.l2BoundUid != in.currentUid) {
+   if (in.auth.l2BoundUid <= 0 || in.auth.l2BoundUid != in.currentUid) {
     return deny(LEVEL_RARE, LEVEL_RECOMMEND, "identity_changed",
-     Lang.pick("App UID changed since authorization — re-authorize required.", "تغيّر UID الخاص بالتطبيق بعد التفويض — يلزم إعادة التفويض."));
+     Lang.pick("App UID missing or changed since authorization — re-authorize required.", "UID الخاص بالتطبيق مفقود أو تغيّر بعد التفويض — يلزم إعادة التفويض."));
    }
   } else {
    // L3 requires separate strong opt-in AND repeated verified per-UID background evidence!
    if (!in.auth.l3OptIn) {
-    int fallback = (in.auth.l2Authorized && (in.auth.l2BoundUid <= 0 || in.auth.l2BoundUid == in.currentUid))
+    int fallback = (in.auth.l2Authorized && in.auth.l2BoundUid == in.currentUid)
      ? LEVEL_RARE : LEVEL_RECOMMEND;
     return deny(LEVEL_RESTRICTED, fallback, "missing_l3_opt_in",
      Lang.pick("Separate strong per-app L3 opt-in required for Restricted.", "يلزم موافقة منفصلة ومشددة لكل تطبيق لتفعيل Restricted (L3)."));
    }
-   if (in.auth.l3BoundUid > 0 && in.auth.l3BoundUid != in.currentUid) {
+   if (in.auth.l3BoundUid <= 0 || in.auth.l3BoundUid != in.currentUid) {
     return deny(LEVEL_RESTRICTED, LEVEL_RECOMMEND, "identity_changed",
-     Lang.pick("App UID changed since L3 opt-in — re-confirm required.", "تغيّر UID الخاص بالتطبيق بعد موافقة L3 — يلزم إعادة التأكيد."));
+     Lang.pick("App UID missing or changed since L3 opt-in — re-confirm required.", "UID الخاص بالتطبيق مفقود أو تغيّر بعد موافقة L3 — يلزم إعادة التأكيد."));
    }
    if (in.auth.verifiedRepeatBgCount < MIN_L3_VERIFIED_REPEATS) {
     return deny(LEVEL_RESTRICTED, LEVEL_RECOMMEND, "insufficient_repeated_evidence",
@@ -607,19 +710,27 @@ final class AppControlEngine {
   final int cleanedUnapplied;
   final int restored;
   final int manualConflicts;
+  final int identityMismatches;
   final int deferred;
 
   RecoveryReport(int promotedApplied, int cleanedUnapplied, int restored, int manualConflicts, int deferred) {
+   this(promotedApplied, cleanedUnapplied, restored, manualConflicts, 0, deferred);
+  }
+
+  RecoveryReport(int promotedApplied, int cleanedUnapplied, int restored,
+                 int manualConflicts, int identityMismatches, int deferred) {
    this.promotedApplied = promotedApplied;
    this.cleanedUnapplied = cleanedUnapplied;
    this.restored = restored;
    this.manualConflicts = manualConflicts;
+   this.identityMismatches = identityMismatches;
    this.deferred = deferred;
   }
  }
 
  /** Abstraction over live Shizuku reads/writes and synchronous durable ownership storage. */
  interface MutationBackend {
+  int resolveCurrentUid(String pkg);        // -1 if removed, shared, system, isolated, or ambiguous
   String readBucketFresh(String pkg);       // MUST bypass CommandCache
   boolean writeBucket(String pkg, String bucketArg);
   boolean persistOwnership(OwnershipRecord rec); // MUST commit synchronously; false aborts write
@@ -652,13 +763,36 @@ final class AppControlEngine {
     if (backend.isEmergencyStop()) {
      return new MutationOutcome(false, "emergency_stop", Lang.pick("Emergency Stop active.", "الإيقاف الطارئ نشط."), null, "");
     }
+    int liveUid = backend.resolveCurrentUid(input.pkg);
+    if (!isValidAppUid(liveUid)) {
+     backend.onLog("deny " + input.pkg, false, "shared_or_system_uid");
+     return new MutationOutcome(false, "shared_or_system_uid",
+      Lang.pick("App is removed, shared, system, isolated, or ambiguous — aborted safely.", "التطبيق محذوف أو مشترك أو للنظام أو غير واضح — تم الإلغاء بأمان."),
+      null, "");
+    }
+    if (input.expectedUid > 0 && input.expectedUid != liveUid) {
+     backend.onLog("deny " + input.pkg, false, "identity_changed");
+     return new MutationOutcome(false, "identity_changed",
+      Lang.pick("App UID changed since preview — aborted safely.", "تغيّر UID الخاص بالتطبيق منذ المعاينة — تم الإلغاء بأمان."),
+      null, "");
+    }
     OwnershipRecord existing = backend.loadOwnership(input.pkg);
-    if (existing != null && OWN_MANUAL_CONFLICT.equals(existing.state)) {
-     return new MutationOutcome(false, "manual_conflict",
-      Lang.pick("Manual change detected earlier — refusing to override.", "رُصد تعديل يدوي سابق — تم رفض الكتابة فوقه."),
+    if (existing != null && (OWN_MANUAL_CONFLICT.equals(existing.state) || OWN_IDENTITY_MISMATCH.equals(existing.state))) {
+     String c = OWN_IDENTITY_MISMATCH.equals(existing.state) ? "identity_mismatch" : "manual_conflict";
+     return new MutationOutcome(false, c,
+      Lang.pick("Prior conflict (" + c + ") detected — refusing to override.", "رُصد تعارض سابق (" + c + ") — تم رفض الكتابة فوقه."),
       existing, "");
     }
-    boolean ownsL2 = existing != null && OWN_APPLIED.equals(existing.state) && existing.level == LEVEL_RARE;
+    if (existing != null && OWN_APPLIED.equals(existing.state) && (!isValidAppUid(existing.uid) || existing.uid != liveUid)) {
+     OwnershipRecord mismatch = existing.withState(OWN_IDENTITY_MISMATCH, backend.nowMs());
+     backend.persistOwnership(mismatch);
+     backend.onLog("identity_mismatch " + input.pkg, false, "recUid=" + existing.uid + " liveUid=" + liveUid);
+     return new MutationOutcome(false, "identity_mismatch",
+      Lang.pick("Persisted ownership UID does not match current app — refusing mutation.", "UID المحفوظ في سجل الملكية لا يطابق التطبيق الحالي — تم رفض التعديل."),
+      mismatch, "");
+    }
+    boolean ownsL2 = existing != null && OWN_APPLIED.equals(existing.state)
+     && existing.level == LEVEL_RARE && existing.uid == liveUid;
     String liveBefore = backend.readBucketFresh(input.pkg);
     if ("unknown".equals(liveBefore) || liveBefore == null || liveBefore.isEmpty()) {
      return new MutationOutcome(false, "bucket_unreadable",
@@ -669,10 +803,12 @@ final class AppControlEngine {
     GateInput recheckIn = new GateInput(
      input.pkg, input.requestedLevel, backend.isEmergencyStop() || input.emergencyStop,
      input.charging, input.chargingBoundary,
-     input.currentUid, input.sharedUid, input.isSystemUid, input.uidKind, input.uidPackageCount,
+     liveUid, input.sharedUid, input.isSystemUid, input.uidKind, input.uidPackageCount,
      input.stats, input.appDrain, input.snapshotWallMs, input.nowWallMs, input.maxEvidenceAgeMs,
      input.repeatReviewFlag, input.auth, input.userPolicies, input.wlAdded, input.wlRemoved,
-     input.runtime, effectiveExpected, liveBefore, ownsL2, input.reasonSummary
+     input.runtime, effectiveExpected, liveBefore, ownsL2, input.reasonSummary,
+     input.expectedUid > 0 ? input.expectedUid : input.currentUid,
+     input.expectedEpoch, input.expectedEvidenceGen, input.actualEvidenceGen
     );
     GateResult gate = backend.recheckGate(recheckIn, liveBefore);
     if (gate == null || !gate.allowed || gate.targetBucket.isEmpty()) {
@@ -691,7 +827,7 @@ final class AppControlEngine {
 
     long now = backend.nowMs();
     OwnershipRecord pending = new OwnershipRecord(
-     input.pkg, input.currentUid, truePrev, gate.targetBucket,
+     input.pkg, liveUid, truePrev, gate.targetBucket,
      input.requestedLevel, OWN_PENDING_WRITE, now, input.reasonSummary
     );
     // CRITICAL: persist ownership synchronously BEFORE any system mutation!
@@ -739,6 +875,12 @@ final class AppControlEngine {
    }
   }
 
+  /**
+   * Restores a legitimately owned app to its original bucket.
+   * Allowed even after revoking L2/L3 authorization or enabling Emergency Stop,
+   * provided persisted rec.uid is valid and matches current single-app UID and
+   * live bucket has not been manually modified.
+   */
   MutationOutcome rollback(String pkg, String reason) {
    synchronized (lock) {
     if (!isSafePackageName(pkg)) {
@@ -748,6 +890,16 @@ final class AppControlEngine {
     if (rec == null || !isReversibleSourceBucket(rec.prevBucket)) {
      return new MutationOutcome(false, "no_ownership",
       Lang.pick("No reversible ownership record found.", "لا يوجد سجل ملكية قابل للاسترجاع."), rec, "");
+    }
+    int liveUid = backend.resolveCurrentUid(pkg);
+    if (!isValidAppUid(rec.uid) || !isValidAppUid(liveUid) || rec.uid != liveUid) {
+     OwnershipRecord mismatch = rec.withState(OWN_IDENTITY_MISMATCH, backend.nowMs());
+     backend.persistOwnership(mismatch);
+     backend.onLog("identity_mismatch " + pkg, false, "recUid=" + rec.uid + " liveUid=" + liveUid);
+     return new MutationOutcome(false, "identity_mismatch",
+      Lang.pick("App identity changed or missing (removed/reinstalled/shared/legacy UID) — refusing restore.",
+                "تغيّرت هوية التطبيق أو فُقدت (محذوف/مُعاد تثبيته/مشترك/سجل قديم) — تم رفض الاسترجاع."),
+      mismatch, "");
     }
     String liveBefore = backend.readBucketFresh(pkg);
     if ("unknown".equals(liveBefore) || liveBefore == null || liveBefore.isEmpty()) {
@@ -812,12 +964,23 @@ final class AppControlEngine {
 
   RecoveryReport recoverPending() {
    synchronized (lock) {
-    int promoted = 0, cleaned = 0, restored = 0, conflicts = 0, deferred = 0;
+    int promoted = 0, cleaned = 0, restored = 0, conflicts = 0, mismatches = 0, deferred = 0;
     List<OwnershipRecord> all = backend.loadAllOwnership();
-    if (all == null || all.isEmpty()) return new RecoveryReport(0, 0, 0, 0, 0);
+    if (all == null || all.isEmpty()) return new RecoveryReport(0, 0, 0, 0, 0, 0);
     for (OwnershipRecord rec : all) {
      if (rec == null || !isSafePackageName(rec.pkg)) continue;
-     if (OWN_APPLIED.equals(rec.state) || OWN_MANUAL_CONFLICT.equals(rec.state)) continue;
+     if (OWN_APPLIED.equals(rec.state) || OWN_MANUAL_CONFLICT.equals(rec.state)
+         || OWN_IDENTITY_MISMATCH.equals(rec.state)) continue;
+
+     // CRITICAL: verify persisted rec.uid against current installed single-app UID BEFORE any action!
+     int liveUid = backend.resolveCurrentUid(rec.pkg);
+     if (!isValidAppUid(rec.uid) || !isValidAppUid(liveUid) || rec.uid != liveUid) {
+      backend.persistOwnership(rec.withState(OWN_IDENTITY_MISMATCH, backend.nowMs()));
+      backend.onLog("recover_identity_mismatch " + rec.pkg, false, "recUid=" + rec.uid + " liveUid=" + liveUid);
+      mismatches++;
+      continue;
+     }
+
      String live = backend.readBucketFresh(rec.pkg);
      if ("unknown".equals(live) || live == null || live.isEmpty()) { deferred++; continue; }
 
@@ -845,6 +1008,7 @@ final class AppControlEngine {
        MutationOutcome rb = rollback(rec.pkg, "crash_recovery");
        if (rb.ok) restored++;
        else if ("manual_conflict".equals(rb.code)) conflicts++;
+       else if ("identity_mismatch".equals(rb.code)) mismatches++;
        else deferred++;
       } else {
        backend.persistOwnership(rec.withState(OWN_MANUAL_CONFLICT, backend.nowMs()));
@@ -852,7 +1016,7 @@ final class AppControlEngine {
       }
      }
     }
-    return new RecoveryReport(promoted, cleaned, restored, conflicts, deferred);
+    return new RecoveryReport(promoted, cleaned, restored, conflicts, mismatches, deferred);
    }
   }
  }

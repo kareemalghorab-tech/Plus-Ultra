@@ -23,6 +23,7 @@ public class Phase3DAndroidTest {
   testBug12PolicyWhitelistSync();
   testStandbyBucketCacheBypassAndInvalidation();
   testLegacyActionLevelMapping();
+  testEvidenceGenerationTransitions();
   System.out.println("Phase3DAndroidTest OK (" + passed + " checks)");
  }
 
@@ -95,5 +96,37 @@ public class Phase3DAndroidTest {
   ok(AppControlEngine.fromLegacyActionLevel(1) == AppControlEngine.LEVEL_RARE, "legacy 1 -> L2");
   ok(AppControlEngine.fromLegacyActionLevel(2) == AppControlEngine.LEVEL_RESTRICTED, "legacy 2 -> L3");
   ok(AppControlEngine.fromLegacyActionLevel(0) == AppControlEngine.LEVEL_RECOMMEND, "legacy 0 -> L1");
+ }
+
+ private static void testEvidenceGenerationTransitions() {
+  EvidenceValidator.Tracker tr = new EvidenceValidator.Tracker();
+  long g0 = tr.evidenceGeneration();
+  tr.invalidateDecisionEvidence("charging_started");
+  long g1 = tr.evidenceGeneration();
+  ok(g1 > g0 && tr.isChargingBoundary(), "charging_started bumps evidenceGeneration and flags boundary");
+
+  tr.invalidateDecisionEvidence("charging_stopped");
+  long g2 = tr.evidenceGeneration();
+  ok(g2 > g1 && tr.isChargingBoundary(), "charging_stopped bumps evidenceGeneration");
+
+  tr.resetAll();
+  long g3 = tr.evidenceGeneration();
+  ok(g3 > g2 && !tr.isChargingBoundary(), "resetAll bumps evidenceGeneration");
+
+  // Epoch change across two valid reports must bump evidenceGeneration!
+  BatteryStatsParser.Report r1 = new BatteryStatsParser.Report();
+  r1.epoch = "ep1";
+  r1.timeOnBatteryMs = 3_600_000L;
+  r1.topApps.add(new BatteryStatsParser.AppDrain("u0a200", "com.example.heavy", 20.0, false, true, "high", "", Collections.singletonList("com.example.heavy"), false, UidResolver.KIND_APP, 0.90));
+  tr.recordSnapshot(r1, 1000L, 1_735_000_000_000L);
+  long gSeed = tr.evidenceGeneration();
+
+  BatteryStatsParser.Report r2 = new BatteryStatsParser.Report();
+  r2.epoch = "ep2";
+  r2.timeOnBatteryMs = 3_700_000L;
+  r2.topApps.add(new BatteryStatsParser.AppDrain("u0a200", "com.example.heavy", 22.0, false, true, "high", "", Collections.singletonList("com.example.heavy"), false, UidResolver.KIND_APP, 0.90));
+  tr.recordSnapshot(r2, 4_000_000L, 1_735_003_999_000L);
+  long gEp = tr.evidenceGeneration();
+  ok(gEp > gSeed, "epoch_changed bumps evidenceGeneration");
  }
 }

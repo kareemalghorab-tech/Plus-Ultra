@@ -112,6 +112,12 @@
 - **EN/AR UI ([`Main.java`](../Main.java)):** Per-app L2/L3 opt-in toggles with UID binding & repeat counter in policy editor, EN/AR preview before apply, Stop & Undo controls, and rootless manual App Info guidance when Shizuku is inactive. Zero new polling or wakeups.
 - **Remaining limitations:** Physical-device validation on SM-S741B (Android 17 / API 37) pending; Phase 3E (`autopilot_actions` SQLite audit log, matched-window causal evaluation, full AI dashboard) awaits review of 3D.
 
+### Phase 3D.1 — Strict UID Identity, Live Evidence Reacquisition & Recovery Safety (PR #6)
+
+- **Persisted UID enforcement ([`AppControlEngine.java`](../AppControlEngine.java), [`AppController.java`](../AppController.java)):** `rollback()` and `recoverPending()` verify `isValidAppUid(rec.uid) && resolveCurrentUid(pkg) == rec.uid` before any read/write/adoption/restore (zero writes and zero `onRecoveredApplied()` on removed, reinstalled, shared, system, or legacy invalid UIDs; marks `OWN_IDENTITY_MISMATCH`). Removed legacy ownership synthesis from `AppController.restoreApp()`. Valid same-UID rollback stays allowed after revoking L2/L3 auth or enabling Emergency Stop.
+- **Normalized `AppDrain` & UID-bound evidence:** Added `normalizeAppUid()` (including multi-user `u10a200`), `appDrainMatchesPackageAndUid()`, and strict positive UID binding on L2/L3 auth. Repeat background-drain epochs (`bg_epochs_uid:<pkg>`) are bound to UID and cleared on identity change via `reconcileAuthForUid()` / `AppController.getAppAuth()`.
+- **Live reacquisition at apply time:** Added monotonic `evidenceGeneration()` on `EvidenceValidator.Tracker` / `Saver`. `AppController.recheckGate()` reacquires live UID, charging/boundary, verified delta, epoch, generation, auth, policies, whitelist, and runtime protections right before mutation — never reusing stale dialog `in.stats`, `in.appDrain`, or `in.chargingBoundary`.
+
 > **Note for Phase 3D (Wakelock-only Attribution = `0.35`):** Single-package apps with valid background wakelock evidence but missing per-UID mAh (`UNKNOWN`) intentionally retain `attributionScore = 0.35` (recommendation-grade). `EvidenceValidator.MIN_AUTO_ATTRIBUTION` (`0.60`) remains unchanged; wakelock-only apps stay strictly at L1 recommend.
 
 ---

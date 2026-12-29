@@ -2331,9 +2331,10 @@ public class Main extends Activity {
      uid, uid < 0, uid < 0, uid >= 0 ? UidResolver.KIND_APP : UidResolver.KIND_UNKNOWN, uid >= 0 ? 1 : 0,
      verifiedStats, ad, Saver.evidenceSnapshotWallMs(), now, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
      lastReview != null && lastReview.apps.get(dec.pkg) != null && lastReview.apps.get(dec.pkg).flag(),
-     AppController.getAppAuth(appCtx, dec.pkg),
+     AppController.getAppAuth(appCtx, dec.pkg, uid),
      AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
-     AppController.collectRuntimeProtected(appCtx), prevBucket, prevBucket, false, dec.reason
+     AppController.collectRuntimeProtected(appCtx), prevBucket, prevBucket, false, dec.reason,
+     uid, Saver.evidenceEpoch(), Saver.evidenceGeneration(), Saver.evidenceGeneration()
     );
     AppControlEngine.MutationOutcome out = AppController.applyControlled(appCtx, in, prevBucket);
     if (out.ok && out.record != null) {
@@ -2723,7 +2724,7 @@ public class Main extends Activity {
        .setPositiveButton(Lang.pick("Undo & exclude","تراجع واستثناء"), (d, i) -> {
         final Context appCtx = getApplicationContext();
         BG_EXECUTOR.execute(() -> {
-         if(!AppController.restoreApp(appCtx,rec.pkg,rec.prevBucket,rec.level)){runOnUiIfAlive(()->msg(Lang.pick("Couldn't confirm restoration (or manual change detected); check Shizuku and app state","تعذر تأكيد الاسترجاع (أو رُصد تعديل يدوي)، راجع Shizuku وحالة التطبيق")));return;}
+         if(!AppController.restoreApp(appCtx,rec.pkg,rec.prevBucket,rec.level)){runOnUiIfAlive(()->msg(Lang.pick("Couldn't confirm restoration (manual change, missing ownership, or UID changed); check App Info","تعذر تأكيد الاسترجاع (تعديل يدوي أو ملكية مفقودة أو تغيّر UID)؛ راجع معلومات التطبيق")));return;}
          AppController.setUserProtected(appCtx,rec.pkg,true);
          AppController.setL2Authorized(appCtx,rec.pkg,-1,false);
          store.upsertAiAction(new AdaptiveAi.ActionRecord(
@@ -3078,7 +3079,9 @@ public class Main extends Activity {
          }
         }
         // Preview assumes L2 auth will be granted on explicit user confirmation below.
-        AppControlEngine.AppAuth existingAuth = AppController.getAppAuth(appCtx, targetPkg);
+        long previewGen = Saver.evidenceGeneration();
+        String previewEpoch = Saver.evidenceEpoch();
+        AppControlEngine.AppAuth existingAuth = AppController.getAppAuth(appCtx, targetPkg, uid);
         AppControlEngine.AppAuth previewAuth = new AppControlEngine.AppAuth(true, uid, existingAuth.l3OptIn, existingAuth.l3BoundUid, existingAuth.verifiedRepeatBgCount);
         AppControlEngine.GateInput previewIn = new AppControlEngine.GateInput(
          targetPkg, AppControlEngine.LEVEL_RARE, p.getBoolean("autopilot_stop", false),
@@ -3088,7 +3091,8 @@ public class Main extends Activity {
          false, previewAuth,
          AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
          AppController.collectRuntimeProtected(appCtx), freshBucket, freshBucket, false,
-         Lang.pick("Manual BatteryStats review","مراجعة BatteryStats يدوية")
+         Lang.pick("Manual BatteryStats review","مراجعة BatteryStats يدوية"),
+         uid, previewEpoch, previewGen, previewGen
         );
         AppControlEngine.GateResult res = AppControlEngine.evaluateGate(previewIn);
         String previewText = AppControlEngine.buildPreview(previewIn, res, freshBucket);
