@@ -39,6 +39,7 @@ public class BootReceiver extends BroadcastReceiver {
     p.edit().remove("adaptive_interval_min").apply();
    }
    p.edit().remove("last_idle_attempt").apply();Saver.state(c).edit().remove("off_since").apply();
+   Saver.invalidateDecisionEvidence("reboot_detected");
    if (Saver.active(c)) {
     final PendingResult pending = goAsync();
     final Context app = c.getApplicationContext();

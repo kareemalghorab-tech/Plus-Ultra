@@ -54,9 +54,8 @@ class Saver {
   return (light ? initial + " ← " + goal : (initial / 1000) + " ← " + (goal / 1000) + Lang.pick(" s"," ث")) + suffix;
  }
 
- private static volatile BatteryStatsParser.Report cachedStats;
- private static volatile long statsTime; private static volatile BatteryStatsParser.DiffResult latestDiff;
- private static volatile long deltaStart;
+ private static final EvidenceValidator.Tracker EVIDENCE = new EvidenceValidator.Tracker();
+ private static volatile long statsTime;
  private static volatile int lastChargingFlag = -1;
  private static final java.util.concurrent.atomic.AtomicBoolean scanning=new java.util.concurrent.atomic.AtomicBoolean();
  static boolean scanEnabled(Context c){
@@ -76,7 +75,11 @@ class Saver {
   if(!allowBySchedule||!scanEnabled(c)||!scanning.compareAndSet(false,true))return;
   try{
    BatteryInfo.Snapshot b=preloaded!=null?preloaded:BatteryInfo.read(c);
-   if(b.screenOn!=0||b.level<=15||b.isChargingOrFull()||b.thermalStatus>=2)return;
+   if(b.isChargingOrFull()){
+    invalidateDecisionEvidence("charging_started");
+    return;
+   }
+   if(b.screenOn!=0||b.level<=15||b.thermalStatus>=2)return;
    long now=android.os.SystemClock.elapsedRealtime();
    SharedPreferences p=Main.prefs(c);
    long last=Math.max(statsTime,p.getLong("last_idle_attempt",-1L));
@@ -87,26 +90,30 @@ class Saver {
    if(cmd.ok&&scanEnabled(c))setCachedStats(BatteryStatsParser.parse(cmd.output,c.getPackageName()));
   }catch(RuntimeException ignored){}finally{scanning.set(false);}
  }
- static synchronized void resetEvidence(){cachedStats=null;latestDiff=null;deltaStart=0;statsTime=0;}
+ static synchronized void resetEvidence(){EVIDENCE.resetAll();statsTime=0;}
+ static synchronized void invalidateDecisionEvidence(String reasonCode){EVIDENCE.invalidateDecisionEvidence(reasonCode);}
+ static String evidenceStatusLabel(){return EVIDENCE.statusText();}
+ static String lastEvidenceRejectionCode(){return EVIDENCE.lastRejectionCode();}
 
  static synchronized void setCachedStats(BatteryStatsParser.Report r) {
-  long now=android.os.SystemClock.elapsedRealtime();
-  if(r==null||r.truncated||r.timeOnBatteryMs<=0)return;
-  long elapsed=now-statsTime;
-  BatteryStatsParser.DiffResult diff=BatteryStatsParser.diff(cachedStats,r);
-  if(!diff.resetDetected&&elapsed<600000L)return;
-  deltaStart=System.currentTimeMillis()-elapsed;
-  latestDiff=diff.resetDetected||elapsed>21600000L||diff.deltaTimeHrs*3600000>elapsed+60000L?null:diff;
-  cachedStats=r;statsTime=now;
+  long nowElapsed=android.os.SystemClock.elapsedRealtime();
+  long nowWall=System.currentTimeMillis();
+  EvidenceValidator.Result res=EVIDENCE.recordSnapshot(r, nowElapsed, nowWall);
+  if(r!=null&&r.hasData()&&!r.truncated&&r.timeOnBatteryMs>0)statsTime=nowElapsed;
+  if(!res.eligible&&!"baseline_seeded".equals(res.reasonCode)&&!"window_too_short".equals(res.reasonCode)){
+   // Leave display cache intact while explicitly rejecting decision-grade evidence.
+   statsTime = r != null && r.hasData() && !r.truncated ? nowElapsed : statsTime;
+  }
  }
  private static synchronized BatteryStatsParser.Report actionDelta(long applied){
-  if(latestDiff==null||deltaStart<applied||android.os.SystemClock.elapsedRealtime()-statsTime>3600000L)return null;
-  BatteryStatsParser.Report d=new BatteryStatsParser.Report();
-  d.timeOnBatteryMs=latestDiff.deltaTimeHrs*3600000.0;
-  d.topApps.addAll(latestDiff.pairedApps);
-  return d;
+  return EVIDENCE.buildVerifiedActionDelta(
+   applied,
+   android.os.SystemClock.elapsedRealtime(),
+   System.currentTimeMillis(),
+   EvidenceValidator.MAX_EVIDENCE_AGE_MS
+  );
  }
- static BatteryStatsParser.Report getCachedStats() { return cachedStats; }
+ static BatteryStatsParser.Report getCachedStats() { return EVIDENCE.displayStats(); }
 
  private static boolean hasActiveAiActions(Context c) {
   try {
@@ -131,10 +138,16 @@ class Saver {
      if(Main.prefs(c).getBoolean("autopilot_stop",false)||!active(c))return;
      BatteryStatsParser.Report bs=actionDelta(rec.appliedAt);
      if(rec.beforeMahHr>0.5||rec.beforeWlMinHr>0.5){
-      if(bs==null||bs.timeOnBatteryMs<=1800000)continue;
+      if(bs==null||!bs.deltaVerified||bs.timeOnBatteryMs<=EvidenceValidator.MIN_ACTION_WINDOW_MS){
+       DiagLog.record(c, "ai", "skip_eval " + rec.pkg, false, 0, EVIDENCE.lastRejectionCode());
+       continue;
+      }
      }
-     AdaptiveAi.Evaluation ev = AdaptiveAi.evaluateWithPerApp(rec, rows, bs, now);
-     if (ev == null) continue;
+     AdaptiveAi.Evaluation ev = AdaptiveAi.evaluateVerified(rec, rows, bs, now);
+     if (ev == null) {
+      DiagLog.record(c, "ai", "skip_eval " + rec.pkg, false, 0, AdaptiveAi.lastEvalRejection());
+      continue;
+     }
      if (ev.shouldRollback) {
       if(!AppController.restoreApp(c, rec.pkg, rec.prevBucket,rec.level))continue;
      }
@@ -162,6 +175,7 @@ class Saver {
   int chgFlag = b.isChargingOrFull() ? 1 : 0;
   if (lastChargingFlag != -1 && lastChargingFlag != chgFlag) {
    ShizukuBridge.invalidateBatteryStats();
+   invalidateDecisionEvidence(chgFlag == 1 ? "charging_started" : "charging_stopped");
   }
   lastChargingFlag = chgFlag;
   SharedPreferences data = Main.prefs(c);
@@ -312,10 +326,11 @@ class Saver {
    }
 
    // SleepSnapshot capture on entering Night/Pocket/Adaptive Idle and morning report on waking
+   BatteryStatsParser.Report displayReport = EVIDENCE.displayStats();
    if (!ending && (chosenMode == PowerMode.NIGHT || chosenMode == PowerMode.POCKET || chosenMode == PowerMode.ADAPTIVE_IDLE)) {
-    SleepSnapshot.captureIfNeeded(c, b, cachedStats);
+    SleepSnapshot.captureIfNeeded(c, b, displayReport);
    } else if (!ending && prevMode == PowerMode.NIGHT && chosenMode != PowerMode.NIGHT) {
-    String morning = SleepSnapshot.finishAndReport(c, b, cachedStats);
+    String morning = SleepSnapshot.finishAndReport(c, b, displayReport);
     if (morning != null && Notifier.enabled(c)) {
      Notifier.post(c, 66, Lang.pick("Morning sleep report","تقرير النوم الصباحي"), morning);
     }
@@ -333,11 +348,7 @@ class Saver {
    if(profile.id==PowerMode.ADAPTIVE_IDLE||profile.id==PowerMode.AI_AUTOPILOT||profile.id==PowerMode.ULTRA_120HZ){
     android.media.AudioManager audio=(android.media.AudioManager)c.getSystemService(Context.AUDIO_SERVICE);
     inUse=audio==null||audio.getMode()!=0||audio.isMusicActive();
-    int candidates=0;
-    BatteryStatsParser.DiffResult report=latestDiff;
-    if(report!=null&&!report.resetDetected&&report.deltaTimeHrs>=0.166&&report.deltaTimeHrs<=6&&clock-statsTime<3600000L)
-     for(BatteryStatsParser.AppDrain item:report.deltaApps)
-      if(item.restrictable&&!item.sharedUid&&item.wakelockMs>=600000&&item.alarmWakeups>=40)candidates++;
+    int candidates=EVIDENCE.countAutoEligibleIdleCandidates(clock, nowMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS);
     IntervalEngine.Summary window=rows==null?null:IntervalEngine.summarize(rows,System.currentTimeMillis()-86400000L);
     double offRate=window==null||window.screenOffMin<90?-1:window.screenOffRate;
     idlePlan=ScreenOffOptimizer.step(b.screenOn!=0,plugged,audio==null||audio.getMode()!=0,
