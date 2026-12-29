@@ -80,23 +80,42 @@ class Model {
   }
 
   double distance(Point x) {
+   double num = 0.0;
+   double den = 0.0;
+
+   // Hour of day (cyclical, always available)
    int dh = Math.abs(hour - x.hour);
-   double d = Math.min(dh, 24 - dh) / 4.0;
-   d += Math.abs(saver - x.saver) * 1.1;
+   double hDiff = Math.min(dh, 24 - dh) / 6.0; // 0..2
+   num += 1.5 * hDiff;
+   den += 1.5;
+
+   // Saver state (always available)
+   num += 1.1 * Math.abs(saver - x.saver);
+   den += 1.1;
+
    if (previous >= 0 && x.previous >= 0) {
-    d += Math.min(25.0, Math.abs(previous - x.previous)) / 4.0;
+    double pDiff = Math.min(25.0, Math.abs(previous - x.previous)) / 10.0; // 0..2.5
+    num += 1.5 * pDiff;
+    den += 1.5;
    }
    if ((weekend == 0 || weekend == 1) && (x.weekend == 0 || x.weekend == 1)) {
-    d += Math.abs(weekend - x.weekend) * 0.45;
+    num += 0.6 * Math.abs(weekend - x.weekend);
+    den += 0.6;
    }
    if ((screenOn == 0 || screenOn == 1) && (x.screenOn == 0 || x.screenOn == 1)) {
-    d += Math.abs(screenOn - x.screenOn) * 0.6;
+    num += 0.8 * Math.abs(screenOn - x.screenOn);
+    den += 0.8;
    }
    if (Double.isFinite(tempC) && Double.isFinite(x.tempC)) {
-    d += Math.min(15.0, Math.abs(tempC - x.tempC)) / 8.0;
+    double tDiff = Math.min(15.0, Math.abs(tempC - x.tempC)) / 8.0; // 0..1.875
+    num += 0.9 * tDiff;
+    den += 0.9;
    }
-   if(netType>=0&&netType<3&&x.netType>=0&&x.netType<3&&netType!=x.netType)d+=0.45;
-   return d;
+   if (netType >= 0 && netType < 3 && x.netType >= 0 && x.netType < 3) {
+    num += 0.6 * (netType != x.netType ? 1.0 : 0.0);
+    den += 0.6;
+   }
+   return den > 0.0 ? (num / den) * 2.0 : 0.0;
   }
  }
 
@@ -227,7 +246,7 @@ class Model {
  }
 
  /**
-  * Leave-one-out MAE on the most recent up to 40 samples.
+  * Expanding-window walk-forward MAE on the most recent up to 40 samples (j < i only).
   */
  static Point beforeInterval(Point p){
   return new Point(p.timestamp,p.hour,p.weekend,p.saver,-1,p.tempC,p.previous,0,0,-1,-1,-1,-1,-1);

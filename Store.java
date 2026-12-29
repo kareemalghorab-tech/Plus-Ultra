@@ -250,13 +250,15 @@ class Store extends SQLiteOpenHelper {
   }
  }
 
- synchronized void insert(Model.Point pt) {
-  if (pt == null || !pt.isValidSample()) return;
+ synchronized boolean insert(Model.Point pt) {
+  if (pt == null || !pt.isValidSample()) return false;
   SQLiteDatabase db = getWritableDatabase();
-  db.insert(TABLE, null, toValues(pt));
+  long rowId = db.insert(TABLE, null, toValues(pt));
+  if (rowId == -1L) return false;
   maybePruneLocked(db, 1);
   invalidateSampleCache();
   PerfMonitor.recordSqliteWrite();
+  return true;
  }
 
  synchronized int importPoints(List<Model.Point> incoming) {

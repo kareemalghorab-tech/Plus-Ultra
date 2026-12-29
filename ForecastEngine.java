@@ -1,0 +1,407 @@
+package eg.kareem.pulse;
+
+import java.util.*;
+
+/**
+ * Pure Java Phase 3B forecasting & live error-tracking engine.
+ * - Produces horizon forecasts: remaining time, +1h/+3h/+6h %, target hour %,
+ *   bedtime %, remaining SOT, idle drain rate, learned next charging opportunity,
+ *   and empirical prediction intervals when supported.
+ * - Stores forecasts BEFORE outcomes are observed and evaluates them ONLY against
+ *   subsequent valid, non-charging, gap-free, compatible intervals.
+ * - Persists bounded, versioned forecast error history with strict corruption recovery.
+ */
+final class ForecastEngine {
+ static final int STATE_VERSION = 1;
+ static final int MAX_HISTORY = 60;
+ static final int MIN_CHARGE_SESSIONS_FOR_NEXT = 3;
+ static final int MIN_LIVE_ERRORS = 3;
+ static final int MIN_CALIBRATED_COVERAGE = 5;
+ static final double Z_80 = 1.2816;
+
+ static final class NextChargeEstimate {
+  final int hour;            // 0..23 median start hour, or -1 if insufficient
+  final int min;             // 0..59
+  final int sessionCount;
+  final double spreadHours;  // circular MAD-like spread in hours (-1 if unknown)
+  final boolean sufficient;
+  final String label;
+
+  NextChargeEstimate(int hour, int min, int sessionCount, double spreadHours, boolean sufficient, String label) {
+   this.hour = hour;
+   this.min = min;
+   this.sessionCount = sessionCount;
+   this.spreadHours = spreadHours;
+   this.sufficient = sufficient;
+   this.label = label;
+  }
+ }
+
+ static final class HorizonForecast {
+  final double expectedRate;
+  final double sigmaRate;          // -1 when uncalibrated
+  final boolean calibrated;
+  final String modelWinner;
+  final boolean usingFallback;
+
+  final double remHoursToReserve;  // -1 if insufficient
+  final double remHoursToZero;     // -1 if insufficient
+  final double pctIn1h;            // -1 if insufficient
+  final double pctIn3h;
+  final double pctIn6h;
+  final double pctIn1hLow, pctIn1hHigh;
+  final double pctIn3hLow, pctIn3hHigh;
+  final double pctIn6hLow, pctIn6hHigh;
+
+  final int targetHour;
+  final double pctAtTarget;        // -1 if insufficient
+  final int bedtimeHour;
+  final double pctAtBedtime;       // -1 if insufficient
+
+  final double remainingSotHours;  // -1 if insufficient
+  final double idleRatePctHr;      // -1 if insufficient
+  final NextChargeEstimate nextCharge;
+  final BatteryBudget.Forecast budget;
+
+  HorizonForecast(double expectedRate, double sigmaRate, boolean calibrated, String modelWinner, boolean usingFallback,
+                  double remHoursToReserve, double remHoursToZero,
+                  double pctIn1h, double pctIn3h, double pctIn6h,
+                  double pctIn1hLow, double pctIn1hHigh,
+                  double pctIn3hLow, double pctIn3hHigh,
+                  double pctIn6hLow, double pctIn6hHigh,
+                  int targetHour, double pctAtTarget,
+                  int bedtimeHour, double pctAtBedtime,
+                  double remainingSotHours, double idleRatePctHr,
+                  NextChargeEstimate nextCharge, BatteryBudget.Forecast budget) {
+   this.expectedRate = expectedRate;
+   this.sigmaRate = sigmaRate;
+   this.calibrated = calibrated;
+   this.modelWinner = modelWinner == null ? "baseline" : modelWinner;
+   this.usingFallback = usingFallback;
+   this.remHoursToReserve = remHoursToReserve;
+   this.remHoursToZero = remHoursToZero;
+   this.pctIn1h = pctIn1h;
+   this.pctIn3h = pctIn3h;
+   this.pctIn6h = pctIn6h;
+   this.pctIn1hLow = pctIn1hLow;
+   this.pctIn1hHigh = pctIn1hHigh;
+   this.pctIn3hLow = pctIn3hLow;
+   this.pctIn3hHigh = pctIn3hHigh;
+   this.pctIn6hLow = pctIn6hLow;
+   this.pctIn6hHigh = pctIn6hHigh;
+   this.targetHour = targetHour;
+   this.pctAtTarget = pctAtTarget;
+   this.bedtimeHour = bedtimeHour;
+   this.pctAtBedtime = pctAtBedtime;
+   this.remainingSotHours = remainingSotHours;
+   this.idleRatePctHr = idleRatePctHr;
+   this.nextCharge = nextCharge;
+   this.budget = budget;
+  }
+
+  boolean hasForecast() { return Double.isFinite(expectedRate) && expectedRate > 0.1; }
+ }
+
+ static NextChargeEstimate estimateNextCharge(List<ChargeTracker.Session> sessions) {
+  if (sessions == null || sessions.isEmpty()) {
+   return new NextChargeEstimate(-1, -1, 0, -1, false, Lang.pick("Insufficient data", "بيانات غير كافية"));
+  }
+  ArrayList<Double> hrs = new ArrayList<>();
+  Calendar cal = Calendar.getInstance();
+  for (ChargeTracker.Session s : sessions) {
+   if (s == null || s.startTs <= 0 || s.endTs <= s.startTs) continue;
+   if (s.deltaLevel() < 10) continue; // ignore brief accidental plug-ins
+   cal.setTimeInMillis(s.startTs);
+   hrs.add(cal.get(Calendar.HOUR_OF_DAY) + cal.get(Calendar.MINUTE) / 60.0);
+  }
+  if (hrs.size() < MIN_CHARGE_SESSIONS_FOR_NEXT) {
+   return new NextChargeEstimate(-1, -1, hrs.size(), -1, false,
+    Lang.pick("Need " + (MIN_CHARGE_SESSIONS_FOR_NEXT - hrs.size()) + " more charge sessions",
+              "نحتاج " + (MIN_CHARGE_SESSIONS_FOR_NEXT - hrs.size()) + " جلسات شحن إضافية"));
+  }
+  // Circular mean for robust wrap-around across midnight.
+  double sinS = 0.0, cosS = 0.0;
+  for (double h : hrs) {
+   double ang = 2.0 * Math.PI * h / 24.0;
+   sinS += Math.sin(ang);
+   cosS += Math.cos(ang);
+  }
+  double meanAng = Math.atan2(sinS, cosS);
+  if (meanAng < 0) meanAng += 2.0 * Math.PI;
+  double meanHr = (meanAng / (2.0 * Math.PI)) * 24.0;
+
+  double r = Math.hypot(sinS, cosS) / hrs.size();
+  // If sessions are spread randomly across the whole day (r < 0.35), admit honestly.
+  if (r < 0.35) {
+   return new NextChargeEstimate(-1, -1, hrs.size(), 6.0, false,
+    Lang.pick("No consistent charging time yet", "لا يوجد وقت شحن ثابت بعد"));
+  }
+  double madSum = 0.0;
+  for (double h : hrs) {
+   double d = Math.abs(h - meanHr);
+   madSum += Math.min(d, 24.0 - d);
+  }
+  double spread = madSum / hrs.size();
+  int hh = ((int) Math.floor(meanHr)) % 24;
+  int mm = (int) Math.round((meanHr - Math.floor(meanHr)) * 60.0);
+  if (mm == 60) { mm = 0; hh = (hh + 1) % 24; }
+  String lbl = String.format(Locale.US, "%02d:%02d (±%.1fh)", hh, mm, spread);
+  return new NextChargeEstimate(hh, mm, hrs.size(), spread, true, lbl);
+ }
+
+ static HorizonForecast buildHorizon(int currentLevel, int currentHour, int currentMin,
+                                     int targetHour, int targetPct, int bedtimeHour, int minReservePct,
+                                     double expectedRate, double screenOnRate, double screenOffRate,
+                                     LocalMl.ModelState mlState, List<ChargeTracker.Session> sessions) {
+  NextChargeEstimate nextChg = estimateNextCharge(sessions);
+  double sigma = (mlState != null && mlState.tests >= BatteryBudget.MIN_CALIBRATION_TESTS && mlState.residualSigma >= 0)
+   ? mlState.residualSigma : -1.0;
+  int calTests = mlState != null ? mlState.tests : 0;
+  boolean calibrated = sigma >= 0 && calTests >= BatteryBudget.MIN_CALIBRATION_TESTS;
+  String winner = mlState != null ? mlState.winner : "baseline";
+  boolean fallback = mlState == null || mlState.usingFallback;
+
+  BatteryBudget.Forecast budget = BatteryBudget.calculate(
+   currentLevel, currentHour, currentMin, targetHour, targetPct, minReservePct,
+   expectedRate, screenOnRate, sigma, calTests
+  );
+  if (currentLevel < 0 || !Double.isFinite(expectedRate) || expectedRate <= 0.1) {
+   return new HorizonForecast(-1, -1, false, winner, true,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    targetHour, -1, bedtimeHour, -1, -1, screenOffRate > 0 ? screenOffRate : -1,
+    nextChg, budget);
+  }
+
+  double remReserve = Math.min(Model.MAX_FORECAST_HOURS, Math.max(0.0, currentLevel - minReservePct) / expectedRate);
+  double remZero = Math.min(Model.MAX_FORECAST_HOURS, currentLevel / expectedRate);
+  double sot = (Double.isFinite(screenOnRate) && screenOnRate > 0.5)
+   ? Math.min(24.0, Math.max(0.0, currentLevel - minReservePct) / screenOnRate) : -1.0;
+
+  double[] p1 = project(currentLevel, expectedRate, 1.0, sigma, calibrated);
+  double[] p3 = project(currentLevel, expectedRate, 3.0, sigma, calibrated);
+  double[] p6 = project(currentLevel, expectedRate, 6.0, sigma, calibrated);
+
+  double curH = currentHour + currentMin / 60.0;
+  double hrsBed = bedtimeHour - curH;
+  if (hrsBed <= 0) hrsBed += 24.0;
+  double pctBed = Math.max(0.0, currentLevel - expectedRate * hrsBed);
+
+  return new HorizonForecast(expectedRate, sigma, calibrated, winner, fallback,
+   remReserve, remZero,
+   p1[0], p3[0], p6[0], p1[1], p1[2], p3[1], p3[2], p6[1], p6[2],
+   targetHour, budget.projectedPctAtTarget, bedtimeHour, pctBed,
+   sot, (Double.isFinite(screenOffRate) && screenOffRate >= 0) ? screenOffRate : -1.0,
+   nextChg, budget);
+ }
+
+ private static double[] project(int level, double rate, double hrs, double sigmaRate, boolean calibrated) {
+  double mid = Math.max(0.0, Math.min(100.0, level - rate * hrs));
+  if (!calibrated) return new double[]{mid, -1.0, -1.0};
+  double band = Z_80 * Math.max(1.5, sigmaRate * Math.sqrt(Math.max(1.0, hrs)));
+  return new double[]{mid, Math.max(0.0, mid - band), Math.min(100.0, mid + band)};
+ }
+
+ /** Forecast stored strictly BEFORE the interval starts. */
+ static final class PendingForecast {
+  final long createdAtTs;
+  final int startLevel;
+  final double predictedRate;
+  final double sigmaRate; // -1 if uncalibrated
+  final String modelName;
+
+  PendingForecast(long createdAtTs, int startLevel, double predictedRate, double sigmaRate, String modelName) {
+   this.createdAtTs = createdAtTs;
+   this.startLevel = startLevel;
+   this.predictedRate = predictedRate;
+   this.sigmaRate = sigmaRate;
+   this.modelName = modelName == null ? "baseline" : modelName;
+  }
+ }
+
+ static final class ErrorEntry {
+  final long ts;
+  final double predicted;
+  final double actual;
+  final double sigma; // -1 if uncalibrated when issued
+  final boolean inBand80;
+
+  ErrorEntry(long ts, double predicted, double actual, double sigma, boolean inBand80) {
+   this.ts = ts;
+   this.predicted = predicted;
+   this.actual = actual;
+   this.sigma = sigma;
+   this.inBand80 = inBand80;
+  }
+ }
+
+ static final class LiveStats {
+  final int count;
+  final double mae;          // -1 if < MIN_LIVE_ERRORS
+  final double rmse;         // -1 if < MIN_LIVE_ERRORS
+  final double bias;         // mean(pred - actual)
+  final int calibratedCount;
+  final double coverage80Pct; // -1 if calibratedCount < MIN_CALIBRATED_COVERAGE
+
+  LiveStats(int count, double mae, double rmse, double bias, int calibratedCount, double coverage80Pct) {
+   this.count = count;
+   this.mae = mae;
+   this.rmse = rmse;
+   this.bias = bias;
+   this.calibratedCount = calibratedCount;
+   this.coverage80Pct = coverage80Pct;
+  }
+ }
+
+ /** Bounded, versioned ring of live forecast-vs-outcome errors. */
+ static final class ErrorLog {
+  private final ArrayList<ErrorEntry> entries = new ArrayList<>();
+  private long lastScoredTs = -1L;
+  boolean recoveredFromCorrupt = false;
+
+  int size() { return entries.size(); }
+
+  /**
+   * Scores a pre-stored forecast against a subsequent interval ONLY if:
+   * - pending matches exact interval start timestamp
+   * - intervalResult is valid (non-charging, no gap, no clock jump, no reboot, no counter reset)
+   * - actualRate is finite and valid
+   */
+  boolean recordIfCompatible(PendingForecast pending, long intervalStartTs, long intervalEndTs,
+                             IntervalEngine.IntervalResult ir, double actualRate) {
+   if (pending == null || ir == null || !ir.valid) return false;
+   if (pending.createdAtTs <= 0 || pending.createdAtTs != intervalStartTs) return false;
+   if (intervalEndTs <= intervalStartTs) return false;
+   if (lastScoredTs > 0 && intervalEndTs <= lastScoredTs) return false; // reject clock-reversed / duplicate
+   if (!Double.isFinite(pending.predictedRate) || pending.predictedRate < 0) return false;
+   if (!Double.isFinite(actualRate) || actualRate < 0 || actualRate > Model.MAX_RATE) return false;
+
+   double err = pending.predictedRate - actualRate;
+   boolean hasBand = Double.isFinite(pending.sigmaRate) && pending.sigmaRate >= 0;
+   boolean inBand = hasBand && Math.abs(err) <= Z_80 * Math.max(0.25, pending.sigmaRate);
+   entries.add(new ErrorEntry(intervalEndTs, pending.predictedRate, actualRate, hasBand ? pending.sigmaRate : -1.0, inBand));
+   if (entries.size() > MAX_HISTORY) entries.remove(0);
+   lastScoredTs = intervalEndTs;
+   return true;
+  }
+
+  LiveStats stats() {
+   int n = entries.size();
+   if (n == 0) return new LiveStats(0, -1, -1, 0, 0, -1);
+   double absS = 0, sqS = 0, biasS = 0;
+   int calN = 0, hits = 0;
+   for (ErrorEntry e : entries) {
+    double err = e.predicted - e.actual;
+    absS += Math.abs(err);
+    sqS += err * err;
+    biasS += err;
+    if (e.sigma >= 0) {
+     calN++;
+     if (e.inBand80) hits++;
+    }
+   }
+   double mae = n >= MIN_LIVE_ERRORS ? absS / n : -1;
+   double rmse = n >= MIN_LIVE_ERRORS ? Math.sqrt(sqS / n) : -1;
+   double bias = n >= MIN_LIVE_ERRORS ? biasS / n : 0;
+   double cov = calN >= MIN_CALIBRATED_COVERAGE ? (hits * 100.0) / calN : -1;
+   return new LiveStats(n, mae, rmse, bias, calN, cov);
+  }
+
+  String serialize() {
+   StringBuilder sb = new StringBuilder();
+   sb.append("v=").append(STATE_VERSION).append(";ls=").append(lastScoredTs).append(";e=");
+   for (int i = 0; i < entries.size(); i++) {
+    ErrorEntry e = entries.get(i);
+    if (i > 0) sb.append('|');
+    sb.append(e.ts).append(',')
+      .append(String.format(Locale.US, "%.4f", e.predicted)).append(',')
+      .append(String.format(Locale.US, "%.4f", e.actual)).append(',')
+      .append(String.format(Locale.US, "%.4f", e.sigma)).append(',')
+      .append(e.inBand80 ? 1 : 0);
+   }
+   return sb.toString();
+  }
+
+  static ErrorLog deserialize(String raw) {
+   ErrorLog log = new ErrorLog();
+   if (raw == null || raw.isEmpty()) return log;
+   if (raw.length() > 16384) { log.recoveredFromCorrupt = true; return log; }
+   try {
+    int vIdx = raw.indexOf("v=");
+    int lsIdx = raw.indexOf(";ls=");
+    int eIdx = raw.indexOf(";e=");
+    if (vIdx != 0 || lsIdx <= 2 || eIdx <= lsIdx + 4) { log.recoveredFromCorrupt = true; return log; }
+    int v = Integer.parseInt(raw.substring(2, lsIdx));
+    if (v != STATE_VERSION) { log.recoveredFromCorrupt = true; return log; }
+    log.lastScoredTs = Long.parseLong(raw.substring(lsIdx + 4, eIdx));
+    String body = raw.substring(eIdx + 3);
+    if (!body.isEmpty()) {
+     String[] rows = body.split("\\|");
+     for (String row : rows) {
+      String[] f = row.split(",");
+      if (f.length != 5) { log.recoveredFromCorrupt = true; return new ErrorLog(true); }
+      long ts = Long.parseLong(f[0]);
+      double pred = Double.parseDouble(f[1]);
+      double act = Double.parseDouble(f[2]);
+      double sig = Double.parseDouble(f[3]);
+      boolean inB = "1".equals(f[4]);
+      if (ts <= 0 || !Double.isFinite(pred) || !Double.isFinite(act) || !Double.isFinite(sig)
+          || pred < 0 || pred > Model.MAX_RATE || act < 0 || act > Model.MAX_RATE) {
+       return new ErrorLog(true);
+      }
+      log.entries.add(new ErrorEntry(ts, pred, act, sig, inB));
+     }
+     while (log.entries.size() > MAX_HISTORY) log.entries.remove(0);
+    }
+    return log;
+   } catch (Exception ignored) {
+    return new ErrorLog(true);
+   }
+  }
+
+  ErrorLog() {}
+  private ErrorLog(boolean corrupt) { this.recoveredFromCorrupt = corrupt; }
+ }
+
+ static String compactSummary(HorizonForecast hf, ErrorLog errorLog) {
+  if (hf == null || !hf.hasForecast()) {
+   return Lang.pick("Insufficient data for horizon forecasts (need valid non-charging intervals).",
+                    "بيانات غير كافية لتوقعات المدى الزمني (نحتاج فترات تفريغ صالحة).");
+  }
+  StringBuilder sb = new StringBuilder();
+  sb.append(String.format(Locale.US, Lang.pick("• Remaining: %.1fh (to reserve) | %.1fh (to 0%%)", "• المتبقي: %.1fس (للاحتياطي) | %.1fس (إلى 0%%)"),
+   hf.remHoursToReserve, hf.remHoursToZero));
+  if (hf.remainingSotHours > 0) {
+   sb.append(String.format(Locale.US, Lang.pick(" | SOT %.1fh", " | SOT %.1fس"), hf.remainingSotHours));
+  }
+  if (hf.idleRatePctHr >= 0) {
+   sb.append(String.format(Locale.US, Lang.pick(" | Idle %.2f%%/h", " | الخمول %.2f%%/س"), hf.idleRatePctHr));
+  }
+  sb.append("\n• +1h: ").append(fmtPct(hf.pctIn1h, hf.pctIn1hLow, hf.pctIn1hHigh))
+    .append(" | +3h: ").append(fmtPct(hf.pctIn3h, hf.pctIn3hLow, hf.pctIn3hHigh))
+    .append(" | +6h: ").append(fmtPct(hf.pctIn6h, hf.pctIn6hLow, hf.pctIn6hHigh));
+  sb.append(String.format(Locale.US, Lang.pick("\n• Target (%02d:00): %.0f%% | Bedtime (%02d:00): %.0f%%", "\n• الهدف (%02d:00): %.0f%% | وقت النوم (%02d:00): %.0f%%"),
+   hf.targetHour, hf.pctAtTarget, hf.bedtimeHour, hf.pctAtBedtime));
+  sb.append(Lang.pick("\n• Next charge (learned): ", "\n• الشحن التالي (متعلَّم): ")).append(hf.nextCharge.label);
+  if (errorLog != null) {
+   ForecastEngine.LiveStats ls = errorLog.stats();
+   if (ls.mae >= 0) {
+    sb.append(String.format(Locale.US,
+     Lang.pick("\n• Live errors (%d): MAE %.2f | RMSE %.2f | Bias %+.2f", "\n• أخطاء حيّة (%d): MAE %.2f | RMSE %.2f | انحياز %+.2f"),
+     ls.count, ls.mae, ls.rmse, ls.bias));
+    if (ls.coverage80Pct >= 0) {
+     sb.append(String.format(Locale.US, Lang.pick(" | 80%% cov %.0f%%", " | تغطية %.0f%%"), ls.coverage80Pct));
+    }
+   } else {
+    sb.append(Lang.pick("\n• Live forecast errors: insufficient (", "\n• أخطاء التوقعات الحيّة: غير كافية ("))
+      .append(ls.count).append("/").append(MIN_LIVE_ERRORS).append(")");
+   }
+  }
+  return sb.toString();
+ }
+
+ private static String fmtPct(double mid, double low, double high) {
+  if (mid < 0) return "—";
+  if (low >= 0 && high >= 0) return String.format(Locale.US, "%.0f%% [%.0f–%.0f]", mid, low, high);
+  return String.format(Locale.US, "%.0f%%", mid);
+ }
+}
