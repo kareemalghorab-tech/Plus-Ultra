@@ -279,6 +279,7 @@ public class Main extends Activity {
  private static volatile long cachedMlRev = -1L;
  private static volatile LocalMl.ModelState cachedMlState;
  private static volatile ForecastEngine.ErrorLog cachedForecastLog;
+ private static final DrainAnomalyEngine.IncidentTracker anomalyTracker = new DrainAnomalyEngine.IncidentTracker();
 
  private static synchronized LocalMl.ModelState getCachedMlState(Context c, Store store, List<Model.Point> rows) {
   long rev = store.sampleRevision();
@@ -465,6 +466,7 @@ public class Main extends Activity {
     }
     double preIssuedForScore = (fcStart == oldTime && est >= 0.0) ? est : -1.0;
     LocalMl.ModelState updatedState = LocalMl.advanceWithHistory(mlState, history, record, postHistory, preIssuedForScore);
+    DrainAnomalyEngine.evaluate(record, history, anomalyTracker, true);
     synchronized (Main.class) {
      cachedMlState = updatedState;
      cachedMlRev = store.sampleRevision(); // exact post-insert revision
@@ -3195,6 +3197,31 @@ public class Main extends Activity {
   TextView mlTv = text(mlb.toString(), 11, WHITE, false, Gravity.START);
   mlTv.setPadding(0, dp(5), 0, 0);
   mlCard.addView(mlTv);
+
+  // 1.8) Personalized Drain Anomaly Check (Phase 3C — informational only, no actions/blame)
+  if (!rows.isEmpty()) {
+   Model.Point latestPt = rows.get(rows.size() - 1);
+   List<Model.Point> priorPts = rows.size() > 1 ? rows.subList(0, rows.size() - 1) : Collections.emptyList();
+   DrainAnomalyEngine.Result anRes = DrainAnomalyEngine.evaluate(latestPt, priorPts, anomalyTracker, false);
+   int anColor = DrainAnomalyEngine.STATUS_ABNORMAL.equals(anRes.status) ? CORAL
+    : (DrainAnomalyEngine.STATUS_WATCH.equals(anRes.status) ? AMBER : MINT);
+   LinearLayout anCard = card(content, CARD_BG, 14, 12, 10);
+   anCard.addView(text(Lang.pick("Personalized drain check (","فحص استنزاف شخصي (") + DrainAnomalyEngine.statusLabel(anRes.status) + ")", 14, anColor, true, Gravity.START));
+   StringBuilder anb = new StringBuilder();
+   anb.append(anRes.message);
+   if (anRes.baselineMedian >= 0) {
+    anb.append(String.format(Locale.US,
+     Lang.pick("\n• Stratum: %s [%s, n=%d] | quant ±%.1f%%/h", "\n• الفئة: %s [%s، n=%d] | دقة ±%.1f%%/س"),
+     anRes.stratumUsed, anRes.fallbackLevel, anRes.comparableCount, anRes.quantMarginPctHr));
+   }
+   if (anRes.cooldownSuppressed) {
+    anb.append(Lang.pick("\n• Repeated alert suppressed by 6h cooldown.", "\n• تم كتم التكرار لفترة تهدئة 6 ساعات."));
+   }
+   anb.append("\n• ").append(anRes.uncertaintyNote);
+   TextView anTv = text(anb.toString(), 11, WHITE, false, Gravity.START);
+   anTv.setPadding(0, dp(4), 0, 0);
+   anCard.addView(anTv);
+  }
 
   String lastSleepRep = SleepSnapshot.lastMorningReport(this);
   if (lastSleepRep != null && !lastSleepRep.isEmpty()) {

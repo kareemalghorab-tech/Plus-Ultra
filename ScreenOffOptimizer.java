@@ -47,4 +47,34 @@ class ScreenOffOptimizer {
   }
   return new Decision(STAGE_DIAGNOSE, false, Lang.pick("Diagnostic stage — check Wakelocks and BatteryStats reports.","مرحلة التشخيص — راقب Wakelocks وتقارير BatteryStats."));
  }
+
+ /**
+  * Phase 3C informational baseline-aware screen-off check.
+  * Never triggers automatic actions — uses personalized median/MAD instead of fixed 1.2%/hr.
+  */
+ static Decision stepWithBaseline(boolean screenOn, boolean charging, boolean activeCall,
+                                  boolean activeMediaOrNav, long offDurationMs,
+                                  DrainAnomalyEngine.Result anomaly) {
+  if (screenOn || charging) {
+   return new Decision(STAGE_RESTORE, false, screenOn
+    ? Lang.pick("Screen on — idle diagnostics paused.","الشاشة مفتوحة — توقف تشخيص الخمول.")
+    : Lang.pick("Phone charging — idle diagnostics paused.","الهاتف على الشاحن — توقف تشخيص الخمول."));
+  }
+  if (activeCall || activeMediaOrNav) {
+   return new Decision(STAGE_OBSERVE, false, Lang.pick("Active call or media/nav — observing only.","مكالمة أو وسائط/ملاحة نشطة — مراقبة فقط."));
+  }
+  if (offDurationMs < 10 * 60000L) {
+   return new Decision(STAGE_OBSERVE, false, Lang.pick("Screen just turned off — observing only.","بداية إغلاق الشاشة — مراقبة فقط."));
+  }
+  if (anomaly == null || DrainAnomalyEngine.STATUS_INSUFFICIENT.equals(anomaly.status)
+      || DrainAnomalyEngine.STATUS_EXCLUDED.equals(anomaly.status)) {
+   return new Decision(STAGE_OBSERVE, false, anomaly != null ? anomaly.message
+    : Lang.pick("Insufficient comparable idle history — continuing observation.","تاريخ خمول مقارن غير كافٍ — استمرار المراقبة."));
+  }
+  if (DrainAnomalyEngine.STATUS_NORMAL.equals(anomaly.status)) {
+   return new Decision(STAGE_EVALUATE, false, anomaly.message);
+  }
+  // Informational only: never allowApply = true from anomaly detection alone.
+  return new Decision(STAGE_DIAGNOSE, false, anomaly.message + " (" + anomaly.uncertaintyNote + ")");
+ }
 }
