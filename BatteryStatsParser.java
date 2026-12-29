@@ -114,6 +114,8 @@ class BatteryStatsParser {
   int samsungHealthAsoc = -1;
   String firstUseDate = "";
   boolean truncated = false;
+  boolean deltaVerified = false;
+  boolean hasWakelockSection = false;
   final List<AppDrain> topApps = new ArrayList<>();
   final List<WakelockEntry> partialLocks = new ArrayList<>();
   final List<WakelockEntry> kernelLocks = new ArrayList<>();
@@ -262,7 +264,7 @@ class BatteryStatsParser {
    }
 
    if (trimmed.startsWith("Estimated power use (mAh)")) { global=false; inEstimated = true; inPartial = false; inKernel = false; inSignal = false; curUidSection = null; continue; }
-   if (trimmed.startsWith("All partial wake locks:")) { inPartial = true; inEstimated = false; inKernel = false; inSignal = false; curUidSection = null; continue; }
+   if (trimmed.startsWith("All partial wake locks:")) { r.hasWakelockSection = true; inPartial = true; inEstimated = false; inKernel = false; inSignal = false; curUidSection = null; continue; }
    if (trimmed.startsWith("All kernel wake locks:")) { inKernel = true; inEstimated = false; inPartial = false; inSignal = false; curUidSection = null; continue; }
    if (trimmed.startsWith("Signal strength time:")) { inSignal = true; inEstimated = false; inPartial = false; inKernel = false; continue; }
    if (trimmed.startsWith("All wakeup reasons:") || trimmed.startsWith("Per-PID Stats:") || trimmed.startsWith("CPU freqs:") || trimmed.startsWith("Statistics since last charge:")) {
@@ -461,6 +463,7 @@ class BatteryStatsParser {
     if (k + 1 >= f.length) continue;
     long dur = safeLong(f[k - 1]); int cnt = safeInt(f[k + 1]);
     if (dur > 0 && cnt >= 0) {
+     r.hasWakelockSection = true;
      r.partialLocks.add(new WakelockEntry(uid, f[4], dur, cnt, false));
      AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
      ad.wakelockMs += dur;

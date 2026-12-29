@@ -125,9 +125,7 @@ class AdaptiveAi {
 
    Review.Record rev = review != null ? review.apps.get(pkg) : null;
    BatteryStatsParser.AppDrain bs = statsByPkg.get(pkg);
-   if (bs != null && (!bs.restrictable || bs.sharedUid)) continue; // never restrict shared UID or UID 0
-
-   if(bs!=null&&bs.sharedUid)continue;
+   if (bs != null && !EvidenceValidator.isEligibleForAutoAction(bs)) continue; // never restrict shared/system/isolated/unknown/low-attribution UIDs
    boolean repeatReview = rev != null && rev.flag();
    boolean heavyWakelock = bs != null && bs.wakelockMs >= 10 * 60000L;
    boolean heavyAlarm = bs != null && bs.alarmWakeups >= 40;
@@ -164,28 +162,82 @@ class AdaptiveAi {
   return out;
  }
 
+ private static volatile String lastEvalRejection = "";
+ static String lastEvalRejection() { return lastEvalRejection; }
+
  static Evaluation evaluate(ActionRecord rec, List<Model.Point> rows, long nowMs) {
+  return evaluateWithPerApp(rec, rows, null, nowMs);
+ }
+
+ /**
+  * Strict automated evaluation entrypoint (Phase 3A.1).
+  * Requires verified same-epoch delta evidence whenever per-app baselines exist.
+  * Never declares success on unverified, truncated, missing, or incomplete data.
+  */
+ static Evaluation evaluateVerified(ActionRecord rec, List<Model.Point> rows,
+                                    BatteryStatsParser.Report verifiedDelta, long nowMs) {
+  lastEvalRejection = "";
+  if (rec == null || !STATUS_ACTIVE.equals(rec.status)) {
+   lastEvalRejection = "inactive_record";
+   return null;
+  }
+  boolean needsPerApp = rec.beforeMahHr > 0.5 || rec.beforeWlMinHr > 0.5;
+  if (needsPerApp) {
+   if (verifiedDelta == null) {
+    lastEvalRejection = "no_diff";
+    return null;
+   }
+   if (verifiedDelta.truncated) {
+    lastEvalRejection = "truncated";
+    return null;
+   }
+   if (!verifiedDelta.deltaVerified || !EvidenceValidator.hasVerifiedEpoch(verifiedDelta)) {
+    lastEvalRejection = "unverified_epoch";
+    return null;
+   }
+   if (verifiedDelta.timeOnBatteryMs <= EvidenceValidator.MIN_ACTION_WINDOW_MS) {
+    lastEvalRejection = "window_too_short";
+    return null;
+   }
+   return evaluateWithPerApp(rec, rows, verifiedDelta, nowMs);
+  }
   return evaluateWithPerApp(rec, rows, null, nowMs);
  }
 
  /**
   * v1.1/2.0 precision evaluator: prefers the specific app's own BatteryStats delta
   * (mAh/hr or wakelock min/hr) to eliminate false rollbacks from unrelated gaming/GPS.
+  * Rejects ambiguous/shared/system/isolated/low-attribution/incomplete evidence rather
+  * than declaring false optimization success.
   */
  static Evaluation evaluateWithPerApp(ActionRecord rec, List<Model.Point> rows,
                                       BatteryStatsParser.Report freshStats, long nowMs) {
-  if (rec == null || !STATUS_ACTIVE.equals(rec.status)) return null;
+  lastEvalRejection = "";
+  if (rec == null || !STATUS_ACTIVE.equals(rec.status)) {
+   lastEvalRejection = "inactive_record";
+   return null;
+  }
 
+  boolean hasPerAppBaseline = rec.beforeMahHr > 0.5 || rec.beforeWlMinHr > 0.5;
   // 1) Try per-app BatteryStats delta first
-  if (freshStats != null && freshStats.timeOnBatteryMs > 1800000 && (rec.beforeMahHr > 0.5 || rec.beforeWlMinHr > 0.5)) {
+  if (freshStats != null && !freshStats.truncated && freshStats.timeOnBatteryMs > EvidenceValidator.MIN_ACTION_WINDOW_MS && hasPerAppBaseline) {
    double hrs = freshStats.timeOnBatteryMs / 3600000.0;
    BatteryStatsParser.AppDrain match = null;
    for (BatteryStatsParser.AppDrain ad : freshStats.topApps) {
     if (rec.pkg.equals(ad.label)) { match = ad; break; }
    }
-   if(match==null||match.sharedUid||!match.restrictable||match.mah<0)return null;
-   double afterMahHr = match != null ? (match.mah / hrs) : 0;
-   double afterWlMinHr = match != null ? ((match.wakelockMs / 60000.0) / hrs) : 0;
+   if (match == null) {
+    lastEvalRejection = "missing_app";
+    return null;
+   }
+   EvidenceValidator.Result ar = EvidenceValidator.validateAppForAuto(match);
+   if (!ar.eligible) {
+    lastEvalRejection = ar.reasonCode;
+    return null;
+   }
+
+   double afterMahHr = match.mah / hrs;
+   double afterWlMinHr = (match.wakelockMs / 60000.0) / hrs;
 
    boolean improved = false;
    String metricNote;
@@ -194,6 +246,11 @@ class AdaptiveAi {
     improved = pct <= -10.0;
     metricNote = String.format(Locale.US, Lang.pick("App drain %.1f → %.1f mAh/hr (%+.0f%%)","سحب التطبيق %.1f ← %.1f mAh/س (%+.0f%%)"), rec.beforeMahHr, afterMahHr, pct);
    } else {
+    // Do NOT treat missing wakelock section as 0 wakelocks (-100% false success).
+    if (!freshStats.hasWakelockSection && match.wakelockMs <= 0 && match.wakelockCount <= 0) {
+     lastEvalRejection = "missing_wakelock_data";
+     return null;
+    }
     double pct = ((afterWlMinHr - rec.beforeWlMinHr) / rec.beforeWlMinHr) * 100.0;
     improved = pct <= -15.0;
     metricNote = String.format(Locale.US, Lang.pick("Wakelock %.1f → %.1f min/hr (%+.0f%%)","Wakelock %.1f ← %.1f د/س (%+.0f%%)"), rec.beforeWlMinHr, afterWlMinHr, pct);
@@ -208,8 +265,17 @@ class AdaptiveAi {
    return new Evaluation(rb, true, Lang.pick("Auto-rolled back ","تراجع تلقائي عن ") + rec.pkg + " (" + metricNote + ").");
   }
 
-  // 2) Fallback: device-level discharge rate after >= 3 samples
-  if (rows == null) return null;
+  // Never fall back to unrelated device-level samples when a per-app baseline exists.
+  if (hasPerAppBaseline) {
+   lastEvalRejection = freshStats == null ? "no_diff" : (freshStats.truncated ? "truncated" : "window_too_short");
+   return null;
+  }
+
+  // 2) Fallback: device-level discharge rate after >= 3 valid post-action samples
+  if (rows == null) {
+   lastEvalRejection = "insufficient_samples";
+   return null;
+  }
   double afterSum = 0;
   int afterCount = 0;
   for (Model.Point p : rows) {
@@ -217,7 +283,10 @@ class AdaptiveAi {
    afterSum += p.rate;
    afterCount++;
   }
-  if (afterCount < 3 || rec.beforeRate <= 0.1) return null;
+  if (afterCount < 3 || rec.beforeRate <= 0.1) {
+   lastEvalRejection = "insufficient_samples";
+   return null;
+  }
 
   double afterAvg = afterSum / afterCount;
   double deltaPct = ((afterAvg - rec.beforeRate) / rec.beforeRate) * 100.0;

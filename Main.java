@@ -333,6 +333,7 @@ public class Main extends Activity {
 
   SharedPreferences.Editor e = p.edit();
   if (snap.isChargingOrFull() || snap.level < 0) {
+   if (snap.isChargingOrFull()) Saver.invalidateDecisionEvidence("charging_started");
    e.remove("level").remove("last").remove("predict").remove("counter").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
@@ -343,6 +344,7 @@ public class Main extends Activity {
    && snap.chargeCounterUah > oldCounter + CHARGE_RISE_UAH;
   if (chargeDetected) {
    ShizukuBridge.invalidateBatteryStats();
+   Saver.invalidateDecisionEvidence("charge_burst");
    saveBaseline(e, snap, now).remove("last").remove("predict").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
@@ -2809,6 +2811,12 @@ public class Main extends Activity {
   } else {
    StringBuilder bsb = new StringBuilder();
    bsb.append(Lang.pick("Source: ","المصدر: ")).append(lastStatsSource);
+   String evNote = !EvidenceValidator.hasVerifiedEpoch(bs)
+    ? EvidenceValidator.reasonText("missing_epoch")
+    : Saver.evidenceStatusLabel();
+   if (evNote != null && !evNote.isEmpty()) {
+    bsb.append(Lang.pick("\n• Evidence: ","\n• الأدلة: ")).append(evNote);
+   }
    if (bs.deepSleepPct >= 0) bsb.append(String.format(Locale.US, Lang.pick("\n• Deep sleep efficiency: %.1f%%","\n• كفاءة السكون العميق: %.1f%%"), bs.deepSleepPct));
    double offSleep=IdleAnalyzer.analyze(bs,-1).screenOffSleepPct;
    if(offSleep>=0) bsb.append(String.format(Locale.US,Lang.pick("\n• Screen-off sleep %.1f%% of %.0f min","\n• السكون أثناء إغلاق الشاشة %.1f%% من %.0f دقيقة"),offSleep,bs.screenOffMs/60000.0));

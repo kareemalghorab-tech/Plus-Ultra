@@ -53,6 +53,13 @@
 - **Interval validation ([`IntervalEngine.java`](IntervalEngine.java)):** Validated `endTs > 0` and `0 <= level <= 100`, deduplicated identical rows in `summarize()`, used `screenOnFrac` before legacy `screenOn` for `overnightRate`, and added `isSnapshotStale()`.
 - **Regression tests ([`Phase3ATest.java`](Phase3ATest.java)):** Added bilingual coverage for resets, shared UIDs, charging boundaries, missing data, duplicates, insufficient history, counter discontinuities, clock changes, invalid/stale snapshots, and legacy v1 migration codec.
 
+### Phase 3A.1 — Verified Epochs & Evidence Isolation (`feat/phase3-adaptive-battery-ai`, PR #3)
+
+- **Centralized evidence validator ([`EvidenceValidator.java`](EvidenceValidator.java)):** Added 3-grade validation (`GRADE_INFO`, `GRADE_RECOMMEND`, `GRADE_AUTO`) and stateful `Tracker` separating informational display cache from verified decision-grade baseline/diff state.
+- **Charging & reset boundary isolation ([`Saver.java`](Saver.java), [`Main.java`](Main.java), [`BootReceiver.java`](BootReceiver.java)):** Invalidates decision-grade evidence on `charging_started`, `charging_stopped`, `charge_burst`, `reboot_detected`, `epoch_changed`, and monotonic discontinuities while preserving display cache; displays explicit EN/AR evidence status/uncertainty in the BatteryStats card; records rejection codes in `DiagLog`.
+- **Prevent false AI success ([`AdaptiveAi.java`](AdaptiveAi.java), [`BatteryStatsParser.java`](BatteryStatsParser.java)):** Added `deltaVerified`, `hasWakelockSection`, `evaluateVerified()`, and `lastEvalRejection()`; blocks shared/system/isolated/unknown/low-attribution UIDs in planning and evaluation; rejects missing wakelock sections and disables device-level fallback when per-app baselines exist. Preserves `V20Test` and `V22Test` compatibility.
+- **Regression tests ([`Phase3A1Test.java`](Phase3A1Test.java)):** Deterministic EN/AR coverage of epoch-less snapshots, charging transitions, brief bursts, stale snapshots, shared/system/isolated/unknown/low-attribution UIDs, missing mAh/wakelock data, counter resets, unverified AI boundary rejection, same-epoch evaluation, and recovery.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.

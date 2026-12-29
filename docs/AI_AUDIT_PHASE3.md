@@ -52,6 +52,12 @@
   - Uses `screenOnFrac` before legacy `screenOn` for `overnightRate`.
   - Added `isSnapshotStale(snapshotTs, nowMs, maxAgeMs)`.
 
+### Phase 3A.1 — Verified Epoch & Evidence Isolation Follow-Up
+
+- **[`EvidenceValidator.java`](../EvidenceValidator.java)** (pure Java): Centralized 3-grade validator (`GRADE_INFO`, `GRADE_RECOMMEND`, `GRADE_AUTO`) and stateful `Tracker` separating the informational display cache from decision-grade baseline & delta state. Requires verified non-empty epoch, non-truncated, non-stale (`IntervalEngine.isSnapshotStale()`), monotonic timing, `>= 30 min` / `<= 6 h` window, non-shared single-app UID (`attributionScore >= 0.60`), and non-negative mAh for automated evidence.
+- **[`Saver.java`](../Saver.java)**, **[`Main.java`](../Main.java)**, **[`BootReceiver.java`](../BootReceiver.java)**: Invalidates decision-grade evidence on `charging_started`, `charging_stopped`, `charge_burst`, `reboot_detected`, `epoch_changed`, `truncated`, and monotonic discontinuities while preserving the informational display cache. Surfaces explicit EN/AR evidence status/uncertainty in the BatteryStats analytics card and logs rejection codes in `DiagLog`.
+- **[`AdaptiveAi.java`](../AdaptiveAi.java)** & **[`BatteryStatsParser.java`](../BatteryStatsParser.java)**: Added `deltaVerified`, `hasWakelockSection`, `evaluateVerified()`, and `lastEvalRejection()`; blocks shared/system/isolated/unknown/low-attribution UIDs in both `planWithHibernation()` and `evaluateWithPerApp()`; rejects missing wakelock sections instead of treating `0` as `-100%` success; prevents falling back to unrelated device-level samples when per-app baselines exist. Preserves `V20Test` and `V22Test` compatibility.
+
 ---
 
 ## 3. Staged Roadmap & Remaining Work
