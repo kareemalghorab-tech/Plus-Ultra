@@ -3,7 +3,7 @@
 > **Snapshot date:** 2026-12-29  
 > **Baseline commit (`main`):** `249962d` (`Add Plus Ultra 3.2 Android source, bilingual tests and English documentation`)  
 > **Integrated `develop` commit:** `b5136f4` (PR #1 + PR #2 merged: Phase 1–1.2 + Phase 2–2.1)  
-> **Active PR branch:** `feat/phase3-adaptive-battery-ai` → `develop` (PR #3, Phase 3A + 3A.1: measurement correctness, attribution, verified-epoch evidence isolation; see [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md))  
+> **Active PR branch:** `feat/phase3-adaptive-battery-ai` → `develop` (PR #3, Phase 3A + 3A.1 + 3A.2: measurement correctness, attribution, verified-epoch evidence isolation, per-UID per-metric validity; see [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md))  
 > **Status:** Source preview (`3.2`, `versionCode 16`, package `eg.kareem.pulse.save`, `minSdkVersion 31`, `targetSdkVersion 35`, compatibility validation plan includes API 31–37; target device Samsung SM-S741B).
 
 ---

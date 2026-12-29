@@ -56,8 +56,30 @@ final class EvidenceValidator {
   if (a == null || a.sharedUid || !a.restrictable || a.isSystemUid) return false;
   if (a.uidKind != UidResolver.KIND_APP) return false;
   if (a.attributionScore < MIN_AUTO_ATTRIBUTION) return false;
-  // Missing mAh (-1) must remain unknown and never pass as 0 for automated decisions.
-  return a.mah >= 0.0;
+  // Require at least one explicitly measured, usable per-UID metric (energy or wakelock).
+  boolean hasEnergy = BatteryStatsParser.isMetricUsable(a.energyState) && a.mah >= 0.0;
+  boolean hasWl = BatteryStatsParser.isMetricUsable(a.wakelockState) && a.wakelockMs >= 0L;
+  return hasEnergy || hasWl;
+ }
+
+ static Result validateMetricForEvaluation(String metricName, int state, double value) {
+  if (state == BatteryStatsParser.METRIC_UNSUPPORTED) {
+   String code = "unsupported_" + metricName + "_data";
+   return new Result(GRADE_INFO, false, code, reasonText(code));
+  }
+  if (state == BatteryStatsParser.METRIC_INVALID) {
+   String code = "invalid_" + metricName + "_data";
+   return new Result(GRADE_INFO, false, code, reasonText(code));
+  }
+  if (state == BatteryStatsParser.METRIC_RESET) {
+   String code = metricName + "_reset";
+   return new Result(GRADE_INFO, false, code, reasonText(code));
+  }
+  if (!BatteryStatsParser.isMetricUsable(state) || !Double.isFinite(value) || value < 0.0) {
+   String code = "missing_" + metricName + "_data";
+   return new Result(GRADE_RECOMMEND, false, code, reasonText(code));
+  }
+  return new Result(GRADE_AUTO, true, "ok", reasonText("ok"));
  }
 
  static Result validateSnapshot(BatteryStatsParser.Report r, long snapshotWallMs, long nowWallMs, long maxAgeMs) {
@@ -120,7 +142,9 @@ final class EvidenceValidator {
   if (a.attributionScore < MIN_AUTO_ATTRIBUTION) {
    return new Result(GRADE_RECOMMEND, false, "low_attribution", reasonText("low_attribution"));
   }
-  if (a.mah < 0.0) {
+  boolean hasEnergy = BatteryStatsParser.isMetricUsable(a.energyState) && a.mah >= 0.0;
+  boolean hasWl = BatteryStatsParser.isMetricUsable(a.wakelockState) && a.wakelockMs >= 0L;
+  if (!hasEnergy && !hasWl) {
    return new Result(GRADE_RECOMMEND, false, "missing_mah", reasonText("missing_mah"));
   }
   return new Result(GRADE_AUTO, true, "ok", reasonText("ok"));
@@ -152,8 +176,12 @@ final class EvidenceValidator {
   if ("isolated_uid".equals(code)) return Lang.pick("Blocked: isolated process UID", "محظور: عملية معزولة");
   if ("unknown_uid".equals(code)) return Lang.pick("Blocked: unresolved UID", "محظور: UID غير محلّل");
   if ("low_attribution".equals(code)) return Lang.pick("Insufficient attribution confidence for auto action", "ثقة نسبة الاستهلاك غير كافية للإجراء التلقائي");
-  if ("missing_mah".equals(code)) return Lang.pick("Missing energy measurement (unknown)", "قياس الطاقة غير متاح (غير معروف)");
-  if ("missing_wakelock_data".equals(code)) return Lang.pick("Missing wakelock evidence in delta", "بيانات Wakelock غير متاحة في الفرق");
+  if ("missing_mah".equals(code) || "missing_energy_data".equals(code)) return Lang.pick("Missing energy measurement (unknown)", "قياس الطاقة غير متاح (غير معروف)");
+  if ("unsupported_energy_data".equals(code)) return Lang.pick("Energy measurement unsupported in source format", "قياس الطاقة غير مدعوم في صيغة التقرير");
+  if ("invalid_energy_data".equals(code) || "energy_reset".equals(code)) return Lang.pick("Invalid or reset energy counter", "عداد الطاقة غير صالح أو أُعيد ضبطه");
+  if ("missing_wakelock_data".equals(code)) return Lang.pick("Missing per-UID wakelock evidence", "بيانات Wakelock الخاصة بهذا التطبيق غير متاحة");
+  if ("unsupported_wakelock_data".equals(code)) return Lang.pick("Wakelock measurement unsupported in source format", "قياس Wakelock غير مدعوم في صيغة التقرير");
+  if ("invalid_wakelock_data".equals(code) || "wakelock_reset".equals(code)) return Lang.pick("Invalid or reset wakelock counter", "عداد Wakelock غير صالح أو أُعيد ضبطه");
   if ("no_eligible_apps".equals(code)) return Lang.pick("No auto-eligible single-app entries in delta", "لا توجد تطبيقات فردية مؤهلة للقرار التلقائي");
   if ("predates_action".equals(code)) return Lang.pick("Delta window started before optimization action", "نافذة القياس بدأت قبل تنفيذ الإجراء");
   return Lang.pick("Evidence unavailable or unverified", "الأدلة غير متاحة أو غير موثّقة");
@@ -324,11 +352,11 @@ final class EvidenceValidator {
    d.sourceFormat = decisionBaseline != null ? decisionBaseline.sourceFormat : "text";
    d.timeOnBatteryMs = deltaMs;
    d.deltaVerified = true;
-   d.hasWakelockSection = decisionBaseline != null && !decisionBaseline.partialLocks.isEmpty();
+   d.hasWakelockSection = false;
    for (BatteryStatsParser.AppDrain a : decisionDiff.pairedApps) {
     if (isEligibleForAutoAction(a)) {
      d.topApps.add(a);
-     if (a.wakelockCount > 0 || a.wakelockMs > 0) d.hasWakelockSection = true;
+     if (BatteryStatsParser.isMetricUsable(a.wakelockState)) d.hasWakelockSection = true;
     }
    }
    if (d.topApps.isEmpty()) {
@@ -347,7 +375,9 @@ final class EvidenceValidator {
    if (decisionDiff.deltaTimeHrs < 0.166 || decisionDiff.deltaTimeHrs > 6.0) return 0;
    int count = 0;
    for (BatteryStatsParser.AppDrain item : decisionDiff.deltaApps) {
-    if (isEligibleForAutoAction(item) && item.wakelockMs >= 600_000L && item.alarmWakeups >= 40) {
+    if (isEligibleForAutoAction(item)
+        && BatteryStatsParser.isMetricUsable(item.wakelockState) && item.wakelockMs >= 600_000L
+        && BatteryStatsParser.isMetricUsable(item.alarmState) && item.alarmWakeups >= 40) {
      count++;
     }
    }

@@ -13,6 +13,17 @@ import java.util.regex.*;
 class BatteryStatsParser {
  static final double UNKNOWN = -1.0;
 
+ static final int METRIC_MISSING = 0;       // Not reported for this UID (never infer as 0)
+ static final int METRIC_EXPLICIT_ZERO = 1; // Explicitly reported as 0
+ static final int METRIC_VALID_POS = 2;     // Explicitly reported positive value
+ static final int METRIC_UNSUPPORTED = 3;   // Not exposed by source format
+ static final int METRIC_INVALID = 4;       // Failed sanity check, negative, or NaN
+ static final int METRIC_RESET = 5;         // Counter rollback / discontinuity in diff
+
+ static boolean isMetricUsable(int state) {
+  return state == METRIC_EXPLICIT_ZERO || state == METRIC_VALID_POS;
+ }
+
  static class AppDrain {
   final String uid;
   final String label;
@@ -38,6 +49,17 @@ class BatteryStatsParser {
   long sensorMs = 0;
   long gpsMs = 0;
   long mobileRadioMs = 0;
+
+  // Per-UID independent measurement availability states (Phase 3A.2)
+  int energyState = METRIC_MISSING;
+  int fgEnergyState = METRIC_MISSING;
+  int bgEnergyState = METRIC_MISSING;
+  int wakelockState = METRIC_MISSING;
+  int cpuState = METRIC_MISSING;
+  int fgState = METRIC_MISSING;
+  int alarmState = METRIC_MISSING;
+  int jobState = METRIC_MISSING;
+  int radioState = METRIC_MISSING;
 
   AppDrain(String uid, String label, double mah) {
    this(uid, label, mah, false, true, "high", "", Collections.emptyList(), false, UidResolver.KIND_APP, mah > 0 ? 0.75 : 0.0);
@@ -66,6 +88,9 @@ class BatteryStatsParser {
    this.isSystemUid = isSystemUid;
    this.uidKind = uidKind;
    this.attributionScore = Math.max(0.0, Math.min(1.0, attributionScore));
+   if (Double.isFinite(mah) && mah > 0.0) this.energyState = METRIC_VALID_POS;
+   else if (mah == 0.0) this.energyState = METRIC_EXPLICIT_ZERO;
+   else this.energyState = METRIC_MISSING;
   }
  }
 
@@ -117,6 +142,7 @@ class BatteryStatsParser {
   boolean deltaVerified = false;
   boolean hasWakelockSection = false;
   final List<AppDrain> topApps = new ArrayList<>();
+  final Map<String, AppDrain> allApps = new LinkedHashMap<>();
   final List<WakelockEntry> partialLocks = new ArrayList<>();
   final List<WakelockEntry> kernelLocks = new ArrayList<>();
   final Map<String, Integer> uidAlarms = new HashMap<>();
@@ -124,7 +150,7 @@ class BatteryStatsParser {
   final Map<String, List<String>> uidToPkgs = new HashMap<>();
 
   boolean hasData() {
-   return !topApps.isEmpty() || !partialLocks.isEmpty() || !kernelLocks.isEmpty() || timeOnBatteryMs > 0;
+   return !topApps.isEmpty() || !allApps.isEmpty() || !partialLocks.isEmpty() || !kernelLocks.isEmpty() || timeOnBatteryMs > 0;
   }
  }
 
@@ -213,6 +239,7 @@ class BatteryStatsParser {
   double weakPctSum = 0;
   boolean sawSignal = false;
   Map<String, AppDrain> appMap = new LinkedHashMap<>();
+  Map<String, Integer> uidAlarmState = new HashMap<>();
 
   for (String line : lines) {
    String trimmed = line.trim();
@@ -308,24 +335,42 @@ class BatteryStatsParser {
     if (m.find()) {
      String uid = m.group(1);
      double mah = safeDouble(m.group(2));
-     if (mah > 0.05) {
+     if (mah > 0.05 || mah == 0.0) {
       AppDrain existing = appMap.get(uid);
       if (existing == null) {
        existing = new AppDrain(uid, uid, mah);
+       existing.energyState = mah > 0.05 ? METRIC_VALID_POS : METRIC_EXPLICIT_ZERO;
        appMap.put(uid, existing);
-      } else if (mah > existing.mah) {
-       existing.mah = mah;
+      } else if (mah > 0.05) {
+       if (mah > existing.mah) existing.mah = mah;
+       existing.energyState = METRIC_VALID_POS;
+      } else if (existing.energyState == METRIC_MISSING) {
+       existing.mah = 0.0;
+       existing.energyState = METRIC_EXPLICIT_ZERO;
       }
       Matcher fgm = P_UID_FG_MAH.matcher(line);
       if (fgm.find()) {
        double fg = safeDouble(fgm.group(1));
-       if (fg >= 0) existing.fgMah = existing.fgMah < 0 ? fg : Math.max(existing.fgMah, fg);
+       if (Double.isFinite(fg) && fg >= 0.0) {
+        existing.fgMah = existing.fgMah < 0 ? fg : Math.max(existing.fgMah, fg);
+        existing.fgEnergyState = existing.fgMah > 0.0 ? METRIC_VALID_POS : METRIC_EXPLICIT_ZERO;
+       } else if (!Double.isFinite(fg) || fg < 0.0) {
+        existing.fgEnergyState = METRIC_INVALID;
+       }
       }
       Matcher bgm = P_UID_BG_MAH.matcher(line);
       if (bgm.find()) {
        double bg = safeDouble(bgm.group(1));
-       if (bg >= 0) existing.bgMah = existing.bgMah < 0 ? bg : Math.max(existing.bgMah, bg);
+       if (Double.isFinite(bg) && bg >= 0.0) {
+        existing.bgMah = existing.bgMah < 0 ? bg : Math.max(existing.bgMah, bg);
+        existing.bgEnergyState = existing.bgMah > 0.0 ? METRIC_VALID_POS : METRIC_EXPLICIT_ZERO;
+       } else if (!Double.isFinite(bg) || bg < 0.0) {
+        existing.bgEnergyState = METRIC_INVALID;
+       }
       }
+     } else if (mah < 0.0) {
+      AppDrain existing = appMap.computeIfAbsent(uid, k -> new AppDrain(k, k, UNKNOWN));
+      existing.energyState = METRIC_INVALID;
      }
     } else if (trimmed.startsWith("Screen:")) r.screenMah = extractFirstNumberAfterColon(trimmed);
     else if (trimmed.startsWith("Cell standby:") || trimmed.startsWith("Mobile radio:")) {
@@ -345,10 +390,18 @@ class BatteryStatsParser {
      String uid = m.group(1);
      long dur = parseDurationMs(m.group(3));
      int cnt = safeInt(m.group(4));
-     r.partialLocks.add(new WakelockEntry(uid, m.group(2).trim(), dur, cnt, false));
      AppDrain ad = appMap.computeIfAbsent(uid, k -> new AppDrain(k, k, UNKNOWN));
-     ad.wakelockMs += dur;
-     ad.wakelockCount += cnt;
+     if (dur < 0 || cnt < 0) {
+      ad.wakelockState = METRIC_INVALID;
+     } else {
+      r.partialLocks.add(new WakelockEntry(uid, m.group(2).trim(), dur, cnt, false));
+      ad.wakelockMs += dur;
+      ad.wakelockCount += cnt;
+      if (ad.wakelockState != METRIC_INVALID) {
+       if (ad.wakelockMs > 0 || ad.wakelockCount > 0) ad.wakelockState = METRIC_VALID_POS;
+       else if (ad.wakelockState == METRIC_MISSING) ad.wakelockState = METRIC_EXPLICIT_ZERO;
+      }
+     }
     }
     continue;
    }
@@ -373,25 +426,58 @@ class BatteryStatsParser {
     AppDrain cur = appMap.get(curUidSection);
     Matcher am = P_WAKEUP_ALARM.matcher(line);
     if (am.find()) {
-     r.uidAlarms.put(curUidSection, r.uidAlarms.getOrDefault(curUidSection, 0) + safeInt(am.group(2)));
+     int cnt = safeInt(am.group(2));
+     if (cnt < 0) {
+      uidAlarmState.put(curUidSection, METRIC_INVALID);
+     } else {
+      r.uidAlarms.put(curUidSection, r.uidAlarms.getOrDefault(curUidSection, 0) + cnt);
+      int prevSt = uidAlarmState.getOrDefault(curUidSection, METRIC_MISSING);
+      if (prevSt != METRIC_INVALID) {
+       uidAlarmState.put(curUidSection, cnt > 0 ? METRIC_VALID_POS : (prevSt == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : prevSt));
+      }
+     }
      continue;
     }
     Matcher cm = P_TOTAL_CPU.matcher(line);
     if (cm.find()) {
      if (cur == null) { cur = new AppDrain(curUidSection, curUidSection, UNKNOWN); appMap.put(curUidSection, cur); }
-     cur.cpuMs += parseDurationMs(cm.group(1)) + parseDurationMs(cm.group(2));
+     long cpu = parseDurationMs(cm.group(1)) + parseDurationMs(cm.group(2));
+     if (cpu < 0) {
+      cur.cpuState = METRIC_INVALID;
+     } else {
+      cur.cpuMs += cpu;
+      if (cur.cpuState != METRIC_INVALID) {
+       cur.cpuState = cur.cpuMs > 0 ? METRIC_VALID_POS : (cur.cpuState == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : cur.cpuState);
+      }
+     }
      continue;
     }
     Matcher fgm = P_FG_ACT.matcher(line);
     if (fgm.find()) {
      if (cur == null) { cur = new AppDrain(curUidSection, curUidSection, UNKNOWN); appMap.put(curUidSection, cur); }
-     cur.fgMs += parseDurationMs(fgm.group(1));
+     long fg = parseDurationMs(fgm.group(1));
+     if (fg < 0) {
+      cur.fgState = METRIC_INVALID;
+     } else {
+      cur.fgMs += fg;
+      if (cur.fgState != METRIC_INVALID) {
+       cur.fgState = cur.fgMs > 0 ? METRIC_VALID_POS : (cur.fgState == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : cur.fgState);
+      }
+     }
      continue;
     }
     Matcher jm = P_JOB.matcher(line);
     if (jm.find()) {
      if (cur == null) { cur = new AppDrain(curUidSection, curUidSection, UNKNOWN); appMap.put(curUidSection, cur); }
-     cur.jobCount += safeInt(jm.group(1));
+     int cnt = safeInt(jm.group(1));
+     if (cnt < 0) {
+      cur.jobState = METRIC_INVALID;
+     } else {
+      cur.jobCount += cnt;
+      if (cur.jobState != METRIC_INVALID) {
+       cur.jobState = cur.jobCount > 0 ? METRIC_VALID_POS : (cur.jobState == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : cur.jobState);
+      }
+     }
      continue;
     }
     Matcher gm = P_GPS.matcher(line);
@@ -409,9 +495,16 @@ class BatteryStatsParser {
     Matcher rm = P_MOBILE_ACTIVE.matcher(line);
     if (rm.find()) {
      long ms = parseDurationMs(rm.group(1));
-     r.totalMobileRadioMs += ms;
      if (cur == null) { cur = new AppDrain(curUidSection, curUidSection, UNKNOWN); appMap.put(curUidSection, cur); }
-     cur.mobileRadioMs += ms;
+     if (ms < 0) {
+      cur.radioState = METRIC_INVALID;
+     } else {
+      r.totalMobileRadioMs += ms;
+      cur.mobileRadioMs += ms;
+      if (cur.radioState != METRIC_INVALID) {
+       cur.radioState = cur.mobileRadioMs > 0 ? METRIC_VALID_POS : (cur.radioState == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : cur.radioState);
+      }
+     }
      continue;
     }
     Matcher ws = P_WIFI_SCAN.matcher(line);
@@ -421,7 +514,7 @@ class BatteryStatsParser {
    }
   }
 
-  return finalizeReport(r, appMap, selfPkg, sawSignal, weakPctSum);
+  return finalizeReport(r, appMap, uidAlarmState, selfPkg, sawSignal, weakPctSum);
  }
 
  /**
@@ -430,6 +523,7 @@ class BatteryStatsParser {
  private static Report parseCheckin(String[] lines, String selfPkg, Report r) {
   r.sourceFormat = "checkin";
   Map<String, AppDrain> appMap = new LinkedHashMap<>();
+  Map<String, Integer> uidAlarmState = new HashMap<>();
   for (String line : lines) {
    if (!line.startsWith("9,")) continue;
    String[] f = line.split(",");
@@ -457,41 +551,80 @@ class BatteryStatsParser {
     if (mah > 0.05) {
      AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
      if (mah > ad.mah) ad.mah = mah;
+     ad.energyState = METRIC_VALID_POS;
+    } else if (mah == 0.0) {
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     if (ad.energyState == METRIC_MISSING) {
+      ad.mah = 0.0;
+      ad.energyState = METRIC_EXPLICIT_ZERO;
+     }
+    } else if (mah < 0.0) {
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     ad.energyState = METRIC_INVALID;
     }
    } else if ("wl".equals(sec) && f.length >= 8) {
     int k = 6; while (k < f.length && !"p".equals(f[k])) k++;
     if (k + 1 >= f.length) continue;
     long dur = safeLong(f[k - 1]); int cnt = safeInt(f[k + 1]);
-    if (dur > 0 && cnt >= 0) {
+    if (dur < 0 || cnt < 0) {
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     ad.wakelockState = METRIC_INVALID;
+    } else if (dur > 0 || cnt > 0) {
      r.hasWakelockSection = true;
      r.partialLocks.add(new WakelockEntry(uid, f[4], dur, cnt, false));
      AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
      ad.wakelockMs += dur;
      ad.wakelockCount += cnt;
+     if (ad.wakelockState != METRIC_INVALID) ad.wakelockState = METRIC_VALID_POS;
+    } else {
+     r.hasWakelockSection = true;
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     if (ad.wakelockState == METRIC_MISSING) ad.wakelockState = METRIC_EXPLICIT_ZERO;
     }
    } else if ("cpu".equals(sec) && f.length >= 6) {
-    long uMs = Math.max(0L, safeLong(f[4]));
-    long sMs = Math.max(0L, safeLong(f[5]));
-    if (uMs + sMs > 0) {
-     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+    long uMs = safeLong(f[4]);
+    long sMs = safeLong(f[5]);
+    AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+    if (uMs < 0 || sMs < 0) {
+     ad.cpuState = METRIC_INVALID;
+    } else {
      ad.cpuMs += uMs + sMs;
+     if (ad.cpuState != METRIC_INVALID) {
+      ad.cpuState = ad.cpuMs > 0 ? METRIC_VALID_POS : (ad.cpuState == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : ad.cpuState);
+     }
     }
    } else if ("fg".equals(sec) && f.length >= 5) {
-    long fgMs = Math.max(0L, safeLong(f[4]));
-    if (fgMs > 0) {
-     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+    long fgMs = safeLong(f[4]);
+    AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+    if (fgMs < 0) {
+     ad.fgState = METRIC_INVALID;
+    } else {
      ad.fgMs += fgMs;
+     if (ad.fgState != METRIC_INVALID) {
+      ad.fgState = ad.fgMs > 0 ? METRIC_VALID_POS : (ad.fgState == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : ad.fgState);
+     }
     }
    } else if ("jb".equals(sec) && f.length >= 7) {
-    int cnt = Math.max(0, safeInt(f[6]));
-    if (cnt > 0) {
-     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+    int cnt = safeInt(f[6]);
+    AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+    if (cnt < 0) {
+     ad.jobState = METRIC_INVALID;
+    } else {
      ad.jobCount += cnt;
+     if (ad.jobState != METRIC_INVALID) {
+      ad.jobState = ad.jobCount > 0 ? METRIC_VALID_POS : (ad.jobState == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : ad.jobState);
+     }
     }
    } else if ("wua".equals(sec) && f.length >= 6) {
-    int cnt = Math.max(0, safeInt(f[5]));
-    if (cnt > 0) {
+    int cnt = safeInt(f[5]);
+    if (cnt < 0) {
+     uidAlarmState.put(uid, METRIC_INVALID);
+    } else {
      r.uidAlarms.put(uid, r.uidAlarms.getOrDefault(uid, 0) + cnt);
+     int prevSt = uidAlarmState.getOrDefault(uid, METRIC_MISSING);
+     if (prevSt != METRIC_INVALID) {
+      uidAlarmState.put(uid, cnt > 0 ? METRIC_VALID_POS : (prevSt == METRIC_MISSING ? METRIC_EXPLICIT_ZERO : prevSt));
+     }
     }
    } else if ("sr".equals(sec) && f.length >= 6) {
     long dur = Math.max(0L, safeLong(f[5]));
@@ -501,10 +634,10 @@ class BatteryStatsParser {
     }
    }
   }
-  return finalizeReport(r, appMap, selfPkg, false, 0);
+  return finalizeReport(r, appMap, uidAlarmState, selfPkg, false, 0);
  }
 
- private static double computeAttributionScore(UidResolver.UidInfo info, double mah, boolean bgEvidence) {
+ private static double computeAttributionScore(UidResolver.UidInfo info, double mah, boolean hasEnergy, boolean bgEvidence) {
   if (info.kind == UidResolver.KIND_ROOT_KERNEL || info.kind == UidResolver.KIND_ISOLATED || info.kind == UidResolver.KIND_UNKNOWN) {
    return 0.0;
   }
@@ -512,35 +645,92 @@ class BatteryStatsParser {
    return info.packages.size() == 1 && mah > 0 ? 0.25 : 0.0;
   }
   if (info.sharedGroup) {
-   return mah > 0 ? 0.25 : 0.10;
+   return hasEnergy && mah >= 0 ? 0.25 : 0.10;
   }
   if (info.packages.size() != 1) return 0.0;
-  if (mah <= 0) return bgEvidence ? 0.35 : 0.0;
+  if (!hasEnergy) return bgEvidence ? 0.35 : 0.0;
   return bgEvidence ? 0.90 : 0.65;
  }
 
- private static Report finalizeReport(Report r, Map<String, AppDrain> appMap, String selfPkg, boolean sawSignal, double weakPctSum) {
+ private static Report finalizeReport(Report r, Map<String, AppDrain> appMap, Map<String, Integer> uidAlarmState,
+                                      String selfPkg, boolean sawSignal, double weakPctSum) {
   // Enforce Computed drain sanity cap AFTER scanning the whole report (BUG-20).
   double cap = r.totalEstMah > 0 ? r.totalEstMah * 1.01 : Double.MAX_VALUE;
   double denominator = r.totalEstMah;
   if (denominator <= 0) {
    denominator = 0;
-   for (AppDrain a : appMap.values()) if (a.mah > 0 && a.mah <= cap) denominator += a.mah;
+   for (AppDrain a : appMap.values()) if (a.energyState == METRIC_VALID_POS && a.mah > 0 && a.mah <= cap) denominator += a.mah;
   }
 
+  boolean isCheckin = "checkin".equals(r.sourceFormat);
   Map<String, AppDrain> dedupByUid = new LinkedHashMap<>();
   for (AppDrain ad : appMap.values()) {
-   double mah = ad.mah > 0 && ad.mah <= cap ? ad.mah : UNKNOWN;
+   int energyState = ad.energyState;
+   double mah;
+   if (ad.mah > cap) {
+    mah = UNKNOWN;
+    energyState = METRIC_INVALID;
+   } else if (energyState == METRIC_VALID_POS && ad.mah > 0.0) {
+    mah = ad.mah;
+   } else if (energyState == METRIC_EXPLICIT_ZERO && ad.mah == 0.0) {
+    mah = 0.0;
+   } else if (energyState == METRIC_INVALID) {
+    mah = UNKNOWN;
+   } else {
+    mah = UNKNOWN;
+    energyState = METRIC_MISSING;
+   }
+
+   int fgEnergyState = ad.fgEnergyState;
+   double fgMah = UNKNOWN;
+   if (ad.fgMah > cap) {
+    fgEnergyState = METRIC_INVALID;
+   } else if (fgEnergyState == METRIC_VALID_POS && ad.fgMah > 0.0) {
+    fgMah = ad.fgMah;
+   } else if (fgEnergyState == METRIC_EXPLICIT_ZERO && ad.fgMah == 0.0) {
+    fgMah = 0.0;
+   } else if (isCheckin && fgEnergyState == METRIC_MISSING) {
+    fgEnergyState = METRIC_UNSUPPORTED;
+   }
+
+   int bgEnergyState = ad.bgEnergyState;
+   double bgMah = UNKNOWN;
+   if (ad.bgMah > cap) {
+    bgEnergyState = METRIC_INVALID;
+   } else if (bgEnergyState == METRIC_VALID_POS && ad.bgMah > 0.0) {
+    bgMah = ad.bgMah;
+   } else if (bgEnergyState == METRIC_EXPLICIT_ZERO && ad.bgMah == 0.0) {
+    bgMah = 0.0;
+   } else if (isCheckin && bgEnergyState == METRIC_MISSING) {
+    bgEnergyState = METRIC_UNSUPPORTED;
+   }
+
+   int alarmState = uidAlarmState.getOrDefault(ad.uid, ad.alarmState);
+   int radioState = (isCheckin && ad.radioState == METRIC_MISSING) ? METRIC_UNSUPPORTED : ad.radioState;
+
    UidResolver.UidInfo info = UidResolver.resolve(ad.uid, r.uidToPkgs.get(ad.uid));
    boolean isSys = info.kind == UidResolver.KIND_SYSTEM || info.kind == UidResolver.KIND_ROOT_KERNEL;
    int alarms = r.uidAlarms.getOrDefault(ad.uid, 0);
-   boolean bgEv = ad.wakelockMs >= 60000L || alarms >= 5 || ad.jobCount >= 5 || ad.mobileRadioMs >= 60000L || ad.bgMah > 0.5;
-   double attrScore = computeAttributionScore(info, mah, bgEv);
+   boolean bgEv = (isMetricUsable(ad.wakelockState) && ad.wakelockMs >= 60000L)
+    || (isMetricUsable(alarmState) && alarms >= 5)
+    || (isMetricUsable(ad.jobState) && ad.jobCount >= 5)
+    || (isMetricUsable(radioState) && ad.mobileRadioMs >= 60000L)
+    || (isMetricUsable(bgEnergyState) && bgMah > 0.5);
+   double attrScore = computeAttributionScore(info, mah, isMetricUsable(energyState), bgEv);
    AppDrain resolved = new AppDrain(ad.uid, info.displayLabel, mah,
     info.sharedGroup, info.restrictable, info.attributionConfidence, info.limitationNote, info.packages,
     isSys, info.kind, attrScore);
-   resolved.fgMah = ad.fgMah >= 0 && ad.fgMah <= cap ? ad.fgMah : UNKNOWN;
-   resolved.bgMah = ad.bgMah >= 0 && ad.bgMah <= cap ? ad.bgMah : UNKNOWN;
+   resolved.energyState = energyState;
+   resolved.fgMah = fgMah;
+   resolved.fgEnergyState = fgEnergyState;
+   resolved.bgMah = bgMah;
+   resolved.bgEnergyState = bgEnergyState;
+   resolved.wakelockState = ad.wakelockState;
+   resolved.cpuState = ad.cpuState;
+   resolved.fgState = ad.fgState;
+   resolved.alarmState = alarmState;
+   resolved.jobState = ad.jobState;
+   resolved.radioState = radioState;
    resolved.backgroundEvidence = bgEv;
    resolved.fgMs = ad.fgMs;
    resolved.cpuMs = ad.cpuMs;
@@ -551,12 +741,17 @@ class BatteryStatsParser {
    resolved.sensorMs = ad.sensorMs;
    resolved.gpsMs = ad.gpsMs;
    resolved.mobileRadioMs = ad.mobileRadioMs;
-   if (denominator > 0 && mah > 0) resolved.sharePct = (mah / denominator) * 100.0;
-   if (selfPkg != null && info.packages.contains(selfPkg) && !info.sharedGroup && mah > 0) {
+   if (denominator > 0 && isMetricUsable(energyState) && mah > 0) resolved.sharePct = (mah / denominator) * 100.0;
+   if (selfPkg != null && info.packages.contains(selfPkg) && !info.sharedGroup && isMetricUsable(energyState) && mah > 0) {
     r.pulseKSelfMah = mah;
    }
-   // Filter out meaningless 0/unknown entries unless they have real wakelock/alarm/CPU evidence
-   boolean meaningful = resolved.mah > 0.1 || resolved.wakelockMs >= 60000L || resolved.alarmWakeups >= 5 || resolved.cpuMs >= 60000L;
+   // Preserve ALL resolved UIDs (including explicit zeros) for accurate diffing.
+   r.allApps.put(resolved.uid, resolved);
+   // Filter out meaningless 0/unknown entries from display list topApps (V30Test).
+   boolean meaningful = (energyState == METRIC_VALID_POS && resolved.mah > 0.1)
+    || (resolved.wakelockState == METRIC_VALID_POS && resolved.wakelockMs >= 60000L)
+    || (resolved.alarmState == METRIC_VALID_POS && resolved.alarmWakeups >= 5)
+    || (resolved.cpuState == METRIC_VALID_POS && resolved.cpuMs >= 60000L);
    if (!meaningful) continue;
    dedupByUid.put(resolved.uid, resolved);
   }
@@ -577,6 +772,16 @@ class BatteryStatsParser {
   }
   if (sawSignal) r.weakSignalPct = Math.min(100.0, Math.max(0.0, weakPctSum));
   return r;
+ }
+
+ private static int computeDeltaState(int prevState, int curState, double deltaVal) {
+  if (prevState == METRIC_UNSUPPORTED || curState == METRIC_UNSUPPORTED) return METRIC_UNSUPPORTED;
+  if (prevState == METRIC_INVALID || curState == METRIC_INVALID) return METRIC_INVALID;
+  if (prevState == METRIC_RESET || curState == METRIC_RESET) return METRIC_RESET;
+  if (!isMetricUsable(prevState) || !isMetricUsable(curState)) return METRIC_MISSING;
+  if (!Double.isFinite(deltaVal)) return METRIC_INVALID;
+  if (deltaVal < 0.0) return METRIC_RESET;
+  return deltaVal == 0.0 ? METRIC_EXPLICIT_ZERO : METRIC_VALID_POS;
  }
 
  static DiffResult diff(Report prev, Report cur) {
@@ -605,36 +810,69 @@ class BatteryStatsParser {
   double dSelf = (prev.pulseKSelfMah >= 0 && cur.pulseKSelfMah >= 0 && cur.pulseKSelfMah >= prev.pulseKSelfMah)
    ? (cur.pulseKSelfMah - prev.pulseKSelfMah) : UNKNOWN;
   DiffResult dr = new DiffResult(false, epochVerified, "", dtHrs, dSelf);
-  Map<String, AppDrain> pMap = new HashMap<>();
-  for (AppDrain a : prev.topApps) pMap.put(a.uid, a);
-  for (AppDrain a : cur.topApps) {
+  Map<String, AppDrain> pMap = new HashMap<>(prev.allApps);
+  for (AppDrain a : prev.topApps) pMap.putIfAbsent(a.uid, a);
+  Map<String, AppDrain> cMap = new LinkedHashMap<>(cur.allApps);
+  for (AppDrain a : cur.topApps) cMap.putIfAbsent(a.uid, a);
+  for (AppDrain a : cMap.values()) {
    AppDrain p = pMap.get(a.uid);
-   if (p == null || p.mah < 0 || a.mah < 0 || a.mah < p.mah) continue;
+   if (p == null) continue;
    if (p.sharedUid != a.sharedUid || p.uidKind != a.uidKind || !p.label.equals(a.label)) continue;
-   long dWl = a.wakelockMs - p.wakelockMs;
-   int dAl = a.alarmWakeups - p.alarmWakeups;
-   long dFg = a.fgMs - p.fgMs;
-   long dCpu = a.cpuMs - p.cpuMs;
-   int dJob = a.jobCount - p.jobCount;
-   long dRadio = a.mobileRadioMs - p.mobileRadioMs;
-   if (dWl < 0 || dAl < 0 || dFg < 0 || dCpu < 0 || dJob < 0 || dRadio < 0) continue;
-   double dMah = a.mah - p.mah;
+
+   int dEnergyState = computeDeltaState(p.energyState, a.energyState, a.mah - p.mah);
+   int dFgEnergyState = computeDeltaState(p.fgEnergyState, a.fgEnergyState, a.fgMah - p.fgMah);
+   int dBgEnergyState = computeDeltaState(p.bgEnergyState, a.bgEnergyState, a.bgMah - p.bgMah);
+   int dWlState = computeDeltaState(p.wakelockState, a.wakelockState, a.wakelockMs - p.wakelockMs);
+   if (isMetricUsable(dWlState) && a.wakelockCount < p.wakelockCount) dWlState = METRIC_RESET;
+   int dCpuState = computeDeltaState(p.cpuState, a.cpuState, a.cpuMs - p.cpuMs);
+   int dFgState = computeDeltaState(p.fgState, a.fgState, a.fgMs - p.fgMs);
+   int dAlarmState = computeDeltaState(p.alarmState, a.alarmState, a.alarmWakeups - p.alarmWakeups);
+   int dJobState = computeDeltaState(p.jobState, a.jobState, a.jobCount - p.jobCount);
+   int dRadioState = computeDeltaState(p.radioState, a.radioState, a.mobileRadioMs - p.mobileRadioMs);
+
+   // Explicit rollback/discontinuity in ANY metric invalidates the app's delta.
+   if (dEnergyState == METRIC_RESET || dFgEnergyState == METRIC_RESET || dBgEnergyState == METRIC_RESET
+       || dWlState == METRIC_RESET || dCpuState == METRIC_RESET || dFgState == METRIC_RESET
+       || dAlarmState == METRIC_RESET || dJobState == METRIC_RESET || dRadioState == METRIC_RESET) {
+    continue;
+   }
+   // Require at least one independently valid primary metric (energy OR wakelock) to pair.
+   if (!isMetricUsable(dEnergyState) && !isMetricUsable(dWlState)) continue;
+
+   double dMah = isMetricUsable(dEnergyState) ? (a.mah - p.mah) : UNKNOWN;
    AppDrain d = new AppDrain(a.uid, a.label, dMah, a.sharedUid, a.restrictable,
     a.attributionConfidence, a.limitationNote, a.packages, a.isSystemUid, a.uidKind, a.attributionScore);
-   if (p.fgMah >= 0 && a.fgMah >= p.fgMah) d.fgMah = a.fgMah - p.fgMah;
-   if (p.bgMah >= 0 && a.bgMah >= p.bgMah) d.bgMah = a.bgMah - p.bgMah;
-   d.fgMs = dFg;
-   d.cpuMs = dCpu;
-   d.wakelockMs = dWl;
-   d.wakelockCount = Math.max(0, a.wakelockCount - p.wakelockCount);
-   d.alarmWakeups = dAl;
-   d.jobCount = dJob;
+   d.energyState = dEnergyState;
+   d.fgEnergyState = dFgEnergyState;
+   d.fgMah = isMetricUsable(dFgEnergyState) ? (a.fgMah - p.fgMah) : UNKNOWN;
+   d.bgEnergyState = dBgEnergyState;
+   d.bgMah = isMetricUsable(dBgEnergyState) ? (a.bgMah - p.bgMah) : UNKNOWN;
+   d.wakelockState = dWlState;
+   d.wakelockMs = isMetricUsable(dWlState) ? (a.wakelockMs - p.wakelockMs) : -1L;
+   d.wakelockCount = isMetricUsable(dWlState) ? (a.wakelockCount - p.wakelockCount) : -1;
+   d.cpuState = dCpuState;
+   d.cpuMs = isMetricUsable(dCpuState) ? (a.cpuMs - p.cpuMs) : -1L;
+   d.fgState = dFgState;
+   d.fgMs = isMetricUsable(dFgState) ? (a.fgMs - p.fgMs) : -1L;
+   d.alarmState = dAlarmState;
+   d.alarmWakeups = isMetricUsable(dAlarmState) ? (a.alarmWakeups - p.alarmWakeups) : -1;
+   d.jobState = dJobState;
+   d.jobCount = isMetricUsable(dJobState) ? (a.jobCount - p.jobCount) : -1;
+   d.radioState = dRadioState;
+   d.mobileRadioMs = isMetricUsable(dRadioState) ? (a.mobileRadioMs - p.mobileRadioMs) : -1L;
    d.sensorMs = Math.max(0, a.sensorMs - p.sensorMs);
    d.gpsMs = Math.max(0, a.gpsMs - p.gpsMs);
-   d.mobileRadioMs = dRadio;
-   d.backgroundEvidence = dWl >= 60000L || dAl >= 5 || dJob >= 5 || dRadio >= 60000L || (d.bgMah > 0.5);
+   d.backgroundEvidence = (isMetricUsable(dWlState) && d.wakelockMs >= 60000L)
+    || (isMetricUsable(dAlarmState) && d.alarmWakeups >= 5)
+    || (isMetricUsable(dJobState) && d.jobCount >= 5)
+    || (isMetricUsable(dRadioState) && d.mobileRadioMs >= 60000L)
+    || (isMetricUsable(dBgEnergyState) && d.bgMah > 0.5);
    dr.pairedApps.add(d);
-   if (dMah >= 1.0 || dWl >= 60000L || dAl >= 5) dr.deltaApps.add(d);
+   if ((isMetricUsable(dEnergyState) && d.mah >= 1.0)
+       || (isMetricUsable(dWlState) && d.wakelockMs >= 60000L)
+       || (isMetricUsable(dAlarmState) && d.alarmWakeups >= 5)) {
+    dr.deltaApps.add(d);
+   }
   }
   dr.deltaApps.sort((x, y) -> Double.compare(y.mah, x.mah));
   return dr;

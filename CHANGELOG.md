@@ -60,6 +60,12 @@
 - **Prevent false AI success ([`AdaptiveAi.java`](AdaptiveAi.java), [`BatteryStatsParser.java`](BatteryStatsParser.java)):** Added `deltaVerified`, `hasWakelockSection`, `evaluateVerified()`, and `lastEvalRejection()`; blocks shared/system/isolated/unknown/low-attribution UIDs in planning and evaluation; rejects missing wakelock sections and disables device-level fallback when per-app baselines exist. Preserves `V20Test` and `V22Test` compatibility.
 - **Regression tests ([`Phase3A1Test.java`](Phase3A1Test.java)):** Deterministic EN/AR coverage of epoch-less snapshots, charging transitions, brief bursts, stale snapshots, shared/system/isolated/unknown/low-attribution UIDs, missing mAh/wakelock data, counter resets, unverified AI boundary rejection, same-epoch evaluation, and recovery.
 
+### Phase 3A.2 — Per-UID, Per-Metric Validity Tracking (`feat/phase3-adaptive-battery-ai`, PR #3)
+
+- **Independent per-metric states ([`BatteryStatsParser.java`](BatteryStatsParser.java)):** Tracked `METRIC_MISSING`, `METRIC_EXPLICIT_ZERO`, `METRIC_VALID_POS`, `METRIC_UNSUPPORTED`, `METRIC_INVALID`, and `METRIC_RESET` independently for `energy`, `fgEnergy`, `bgEnergy`, `wakelock`, `cpu`, `fg`, `alarm`, `job`, and `radio` (including `wakelockCount` rollback checks). Preserved explicit zeros in `Report.allApps` for accurate diffing while keeping `Report.topApps` filtered (`V30Test` compatible). Marked unsupported `--checkin` metrics as `METRIC_UNSUPPORTED`.
+- **Strict delta & evaluation propagation ([`EvidenceValidator.java`](EvidenceValidator.java), [`AdaptiveAi.java`](AdaptiveAi.java)):** Added `validateMetricForEvaluation()`, removed report-wide `hasWakelockSection` reliance in `evaluateWithPerApp()`, required usable per-UID states in `countAutoEligibleIdleCandidates()` and `planWithHibernation()`, preserved independent energy evaluation when wakelocks are missing, recorded measured `afterRate` accurately, and added EN/AR rejection reasons.
+- **End-to-end tests ([`Phase3A2Test.java`](Phase3A2Test.java)):** Added 60 parser-to-evaluation checks covering Reproductions A & B, missing endpoints, explicit zeros, positive-to-zero and rollback deltas, truncated/checkin reports, shared UIDs, independent validity, and recovery.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.

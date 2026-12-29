@@ -127,13 +127,20 @@ class AdaptiveAi {
    BatteryStatsParser.AppDrain bs = statsByPkg.get(pkg);
    if (bs != null && !EvidenceValidator.isEligibleForAutoAction(bs)) continue; // never restrict shared/system/isolated/unknown/low-attribution UIDs
    boolean repeatReview = rev != null && rev.flag();
-   boolean heavyWakelock = bs != null && bs.wakelockMs >= 10 * 60000L;
-   boolean heavyAlarm = bs != null && bs.alarmWakeups >= 40;
+   boolean hasUsableWl = bs != null && bs.wakelockState != BatteryStatsParser.METRIC_INVALID
+    && bs.wakelockState != BatteryStatsParser.METRIC_UNSUPPORTED
+    && bs.wakelockState != BatteryStatsParser.METRIC_RESET;
+   boolean hasUsableAlarm = bs != null && bs.alarmState != BatteryStatsParser.METRIC_INVALID
+    && bs.alarmState != BatteryStatsParser.METRIC_UNSUPPORTED
+    && bs.alarmState != BatteryStatsParser.METRIC_RESET;
+   boolean hasUsableEnergy = bs != null && BatteryStatsParser.isMetricUsable(bs.energyState);
+   boolean heavyWakelock = hasUsableWl && bs.wakelockMs >= 10 * 60000L;
+   boolean heavyAlarm = hasUsableAlarm && bs.alarmWakeups >= 40;
    // Never restrict solely on cumulative mAh (e.g. Samsung Health 162 mAh without background proof)
-   boolean heavyMah = bs != null && bs.mah >= 120.0 && (heavyWakelock || heavyAlarm || repeatReview);
+   boolean heavyMah = hasUsableEnergy && bs.mah >= 120.0 && (heavyWakelock || heavyAlarm || repeatReview);
    long fgMs = foregroundTotals7d != null ? foregroundTotals7d.getOrDefault(pkg, -1L) : -1L;
    boolean unusedDrainer = (foregroundTotals7d != null && fgMs >= 0 && fgMs < 120000L)
-    && bs != null && (bs.mah >= 25.0 || bs.wakelockMs >= 3 * 60000L);
+    && bs != null && ((hasUsableEnergy && bs.mah >= 25.0) || (hasUsableWl && bs.wakelockMs >= 3 * 60000L));
 
    int signals = (repeatReview ? 1 : 0) + (heavyWakelock ? 1 : 0) + (heavyAlarm ? 1 : 0)
     + (heavyMah ? 1 : 0) + (unusedDrainer ? 1 : 0);
@@ -236,32 +243,40 @@ class AdaptiveAi {
     return null;
    }
 
-   double afterMahHr = match.mah / hrs;
-   double afterWlMinHr = (match.wakelockMs / 60000.0) / hrs;
-
    boolean improved = false;
    String metricNote;
+   double recordedAfter;
    if (rec.beforeMahHr > 0.5) {
-    double pct = ((afterMahHr - rec.beforeMahHr) / rec.beforeMahHr) * 100.0;
-    improved = pct <= -10.0;
-    metricNote = String.format(Locale.US, Lang.pick("App drain %.1f → %.1f mAh/hr (%+.0f%%)","سحب التطبيق %.1f ← %.1f mAh/س (%+.0f%%)"), rec.beforeMahHr, afterMahHr, pct);
-   } else {
-    // Do NOT treat missing wakelock section as 0 wakelocks (-100% false success).
-    if (!freshStats.hasWakelockSection && match.wakelockMs <= 0 && match.wakelockCount <= 0) {
-     lastEvalRejection = "missing_wakelock_data";
+    EvidenceValidator.Result er = EvidenceValidator.validateMetricForEvaluation("energy", match.energyState, match.mah);
+    if (!er.eligible) {
+     lastEvalRejection = er.reasonCode;
      return null;
     }
+    double afterMahHr = match.mah / hrs;
+    double pct = ((afterMahHr - rec.beforeMahHr) / rec.beforeMahHr) * 100.0;
+    improved = pct <= -10.0;
+    recordedAfter = afterMahHr;
+    metricNote = String.format(Locale.US, Lang.pick("App drain %.1f → %.1f mAh/hr (%+.0f%%)","سحب التطبيق %.1f ← %.1f mAh/س (%+.0f%%)"), rec.beforeMahHr, afterMahHr, pct);
+   } else {
+    // STRICT per-UID check: never infer wakelock availability from report-wide hasWakelockSection.
+    EvidenceValidator.Result wr = EvidenceValidator.validateMetricForEvaluation("wakelock", match.wakelockState, match.wakelockMs);
+    if (!wr.eligible) {
+     lastEvalRejection = wr.reasonCode;
+     return null;
+    }
+    double afterWlMinHr = (match.wakelockMs / 60000.0) / hrs;
     double pct = ((afterWlMinHr - rec.beforeWlMinHr) / rec.beforeWlMinHr) * 100.0;
     improved = pct <= -15.0;
+    recordedAfter = afterWlMinHr;
     metricNote = String.format(Locale.US, Lang.pick("Wakelock %.1f → %.1f min/hr (%+.0f%%)","Wakelock %.1f ← %.1f د/س (%+.0f%%)"), rec.beforeWlMinHr, afterWlMinHr, pct);
    }
    if (improved) {
     ActionRecord kept = new ActionRecord(rec.pkg, rec.level, rec.prevBucket, rec.beforeRate,
-     rec.appliedAt, afterMahHr, STATUS_KEPT, 0, rec.reason, rec.beforeMahHr, rec.beforeWlMinHr);
+     rec.appliedAt, recordedAfter, STATUS_KEPT, 0, rec.reason, rec.beforeMahHr, rec.beforeWlMinHr);
     return new Evaluation(kept, false, Lang.pick("Restriction succeeded for ","نجح تقييد ") + rec.pkg + " (" + metricNote + Lang.pick(") — kept.",") — تم التثبيت."));
    }
    ActionRecord rb = new ActionRecord(rec.pkg, rec.level, rec.prevBucket, rec.beforeRate,
-    rec.appliedAt, afterMahHr, STATUS_ROLLED_BACK, nowMs + COOLDOWN_MS, rec.reason, rec.beforeMahHr, rec.beforeWlMinHr);
+    rec.appliedAt, recordedAfter, STATUS_ROLLED_BACK, nowMs + COOLDOWN_MS, rec.reason, rec.beforeMahHr, rec.beforeWlMinHr);
    return new Evaluation(rb, true, Lang.pick("Auto-rolled back ","تراجع تلقائي عن ") + rec.pkg + " (" + metricNote + ").");
   }
 
