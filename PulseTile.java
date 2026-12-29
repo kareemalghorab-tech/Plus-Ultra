@@ -38,7 +38,8 @@ public class PulseTile extends TileService {
     android.app.job.JobInfo j = new android.app.job.JobInfo.Builder(27, new ComponentName(this, Main.Sampler.class))
      .setPeriodic(1800000L).setPersisted(true).build();
     if (jobs != null && jobs.schedule(j) == android.app.job.JobScheduler.RESULT_SUCCESS) {
-     p.edit().putBoolean("enabled", true).apply();
+     p.edit().putBoolean("enabled", true).putInt("adaptive_interval_min", AdaptiveScheduler.INTERVAL_MIN_ACTIVE).apply();
+     PerfMonitor.recordScheduleIntervalMin(AdaptiveScheduler.INTERVAL_MIN_ACTIVE);
     }
    }
    Saver.start(this);
