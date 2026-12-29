@@ -9,17 +9,30 @@ import android.content.*;
 class ChargeRecorder {
  private static final String PREFS = "charge_live";
 
+ static boolean flushWith(java.util.function.BooleanSupplier persist, Runnable clearPending) {
+  boolean saved;
+  try {
+   saved = persist.getAsBoolean();
+  } catch (RuntimeException ex) {
+   return false;
+  }
+  if (saved) clearPending.run();
+  return saved;
+ }
+
  static synchronized void update(Context c, BatteryInfo.Snapshot s) {
   if (s == null || s.level < 0) return;
   SharedPreferences sp = c.getSharedPreferences(PREFS, 0);
   long now = System.currentTimeMillis();
   boolean charging = s.isChargingOrFull();
   boolean active = sp.getBoolean("active", false);
+  boolean pendingRetry = sp.getLong("pending_end_ts", 0L) > 0L;
 
   if (charging) {
    int ma = s.currentMaAbs();
-   if (!active) {
+   if (!active || pendingRetry) {
     SharedPreferences.Editor e = sp.edit()
+     .clear()
      .putBoolean("active", true)
      .putLong("start_ts", now)
      .putInt("start_level", s.level)
@@ -59,6 +72,8 @@ class ChargeRecorder {
    }
   } else if (active) {
    long startTs = sp.getLong("start_ts", 0);
+   long endTs = sp.getLong("pending_end_ts", 0L);
+   if (endTs <= 0L) endTs = now;
    int startLvl = sp.getInt("start_level", -1);
    int endLvl = Math.max(sp.getInt("end_level", startLvl), startLvl);
    long startUah = sp.getLong("start_uah", -1);
@@ -70,18 +85,24 @@ class ChargeRecorder {
    int avgMa = cntMa > 0 ? (int) Math.round(sumMa / (double) cntMa) : -1;
    int maxMa = sp.getInt("max_ma", -1);
    int plugType = sp.getInt("plug_type", 0);
-   sp.edit().clear().apply();
 
-   long durMs = now - startTs;
-   if (startTs > 0 && durMs >= 5 * 60000L && endLvl - startLvl >= 3) {
-    double cap = ChargeTracker.estimateCapacityMah(startLvl, endLvl, startUah, endUah);
-    ChargeTracker.Session session = new ChargeTracker.Session(
-     startTs, now, startLvl, endLvl, startUah, endUah, peakTemp, avgMa, maxMa, plugType, cap
-    );
-    try {
-     Store.get(c).insertCharge(session);
-    } catch (Exception ignored) {
-    }
+   long durMs = endTs - startTs;
+   if (startTs <= 0 || durMs < 5 * 60000L || endLvl - startLvl < 3) {
+    sp.edit().clear().commit();
+    return;
+   }
+   double cap = ChargeTracker.estimateCapacityMah(startLvl, endLvl, startUah, endUah);
+   final ChargeTracker.Session session = new ChargeTracker.Session(
+    startTs, endTs, startLvl, endLvl, startUah, endUah, peakTemp, avgMa, maxMa, plugType, cap
+   );
+   final long pinnedEndTs = endTs;
+   boolean ok = flushWith(
+    () -> Store.get(c).insertCharge(session),
+    () -> sp.edit().clear().commit()
+   );
+   if (!ok) {
+    sp.edit().putLong("pending_end_ts", pinnedEndTs).commit();
+    android.util.Log.w("PulseK", "ChargeRecorder deferred clear: SQLite insertCharge failed");
    }
   }
  }

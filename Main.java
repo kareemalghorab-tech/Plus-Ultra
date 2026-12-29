@@ -25,9 +25,19 @@ public class Main extends Activity {
  private static final int REQ_IMPORT_BATTERYSTATS = 104;
  private static final int REQ_EXPORT_FULL_BACKUP = 105;
  private static final int REQ_IMPORT_FULL_BACKUP = 106;
- private static final int REQ_EXPORT_DIAG_ZIP = 107;
- private static boolean diagZipFullMode = false;
+ private static final int REQ_EXPORT_DIAG_ZIP_PRIV = 107;
+ private static final int REQ_EXPORT_DIAG_ZIP_FULL = 108;
+ private static final String PENDING_REPORT_FILE = "pending_report.txt";
+ private static final long CACHED_STATS_MAX_AGE_MS = 5 * 60 * 1000L;
+ private static final java.util.concurrent.ExecutorService BG_EXECUTOR =
+  java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+   Thread t = new Thread(r, "PulseWorker");
+   t.setDaemon(true);
+   return t;
+  });
  private int selectedPeriodHrs = 24;
+ private List<ChargeTracker.Session> renderCharges = Collections.emptyList();
+ private LocalMl.ModelState renderMlState = new LocalMl.ModelState();
  private static final long MIN_INTERVAL_MS = 1500000L; // 25 min
  private static final long MAX_INTERVAL_MS = 7200000L; // 2 hr
  private static final long CHARGE_RISE_UAH = 15000L;   // 15 mAh jitter guard
@@ -304,9 +314,40 @@ public class Main extends Activity {
   return MUTED;
  }
 
+ private boolean isUiAlive() { return !isFinishing() && !isDestroyed(); }
+ private void runOnUiIfAlive(Runnable r) {
+  runOnUiThread(() -> { if (isUiAlive()) r.run(); });
+ }
+ private File pendingReportFile() { return new File(getCacheDir(), PENDING_REPORT_FILE); }
+ private boolean savePendingReport(String body) {
+  try (OutputStream out = new FileOutputStream(pendingReportFile())) {
+   out.write(body.getBytes(StandardCharsets.UTF_8));
+   return true;
+  } catch (IOException ex) {
+   android.util.Log.w("PulseK", "Failed to stage pending report", ex);
+   return false;
+  }
+ }
+ private String readAndClearPendingReport() {
+  File f = pendingReportFile();
+  if (!f.exists()) return null;
+  try (InputStream in = new FileInputStream(f)) {
+   ByteArrayOutputStream bos = new ByteArrayOutputStream();
+   byte[] buf = new byte[4096];
+   int n;
+   while ((n = in.read(buf)) > 0 && bos.size() < 2 * 1024 * 1024) bos.write(buf, 0, n);
+   return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+  } catch (IOException ex) {
+   return null;
+  } finally {
+   //noinspection ResultOfMethodCallIgnored
+   f.delete();
+  }
+ }
+
  public void onCreate(Bundle b) {
   super.onCreate(b);
-  if(b!=null){activeTab=b.getInt("tab",0);detail=b.getBoolean("detail",false);}
+  if(b!=null){activeTab=b.getInt("tab",0);detail=b.getBoolean("detail",false);pending=b.getString("pending_vpn_pkg",null);}
   getWindow().getDecorView().setLayoutDirection(Lang.ar?View.LAYOUT_DIRECTION_RTL:View.LAYOUT_DIRECTION_LTR);
   p = prefs(this);
   installDiagnostics();
@@ -354,7 +395,14 @@ public class Main extends Activity {
   button(body,Lang.pick("Retry","إعادة المحاولة"),WHITE,CARD_ALT,BORDER,()->{
    getSharedPreferences("diagnostics",0).edit().clear().apply();recreate();
   });
-  if(Saver.active(this))button(body,Lang.pick("Stop saving & restore display","إيقاف التوفير واسترجاع الشاشة"),WHITE,CARD_BG,BORDER,()->{Saver.run(this,true);msg(Saver.active(this)?Lang.pick("Check Modify System Settings permission","راجع إذن تعديل الإعدادات"):Lang.pick("Saving stopped","تم إيقاف التوفير"));});
+  if(Saver.active(this))button(body,Lang.pick("Stop saving & restore display","إيقاف التوفير واسترجاع الشاشة"),WHITE,CARD_BG,BORDER,()->{
+   final Context appCtx=getApplicationContext();
+   BG_EXECUTOR.execute(()->{
+    Saver.run(appCtx,true);
+    boolean stillActive=Saver.active(appCtx);
+    runOnUiIfAlive(()->msg(stillActive?Lang.pick("Check Modify System Settings permission","راجع إذن تعديل الإعدادات"):Lang.pick("Saving stopped","تم إيقاف التوفير")));
+   });
+  });
   if(LinkPause.active!=null)button(body,Lang.pick("Restore connectivity","استرجاع الاتصال"),WHITE,CARD_BG,BORDER,()->stopService(new Intent(this,LinkPause.class)));
   TextView log=text(trace,13,MUTED,false,Gravity.LEFT);
   log.setTextIsSelectable(true);body.addView(log);setContentView(page);
@@ -507,174 +555,218 @@ public class Main extends Activity {
   if(req==904){if(res==RESULT_OK)content.post(this::beginPause);else pending=null;return;}
   super.onActivityResult(req, res, data);
   if (res != RESULT_OK || data == null || data.getData() == null) return;
-  Uri uri = data.getData();
+  final Uri uri = data.getData();
+  final Context appCtx = getApplicationContext();
   if(req==981){
-   final String body=reportPayload;reportPayload=null;if(body==null){msg(Lang.pick("Regenerate report","أعد إنشاء التقرير"));return;}
-   new Thread(()->{
-    try(OutputStream out=getContentResolver().openOutputStream(uri)){out.write(body.getBytes(StandardCharsets.UTF_8));}
-    catch(Exception e){runOnUiThread(()->msg(Lang.pick("Save failed","فشل الحفظ")));return;}
-    runOnUiThread(()->msg(Lang.pick("Report saved","تم حفظ التقرير")));
-   }).start();return;
+   final String body = reportPayload != null ? reportPayload : readAndClearPendingReport();
+   reportPayload = null;
+   if(body==null){msg(Lang.pick("Regenerate report","أعد إنشاء التقرير"));return;}
+   BG_EXECUTOR.execute(()->{
+    try(OutputStream out=appCtx.getContentResolver().openOutputStream(uri)){
+     if(out==null)throw new IOException("null stream");
+     out.write(body.getBytes(StandardCharsets.UTF_8));
+    }catch(Exception e){
+     runOnUiIfAlive(()->msg(Lang.pick("Save failed","فشل الحفظ")));
+     return;
+    }
+    runOnUiIfAlive(()->msg(Lang.pick("Report saved","تم حفظ التقرير")));
+   });
+   return;
   }
   if(req==982){
-   new Thread(()->{
-    try(InputStream in=getContentResolver().openInputStream(uri)){
+   BG_EXECUTOR.execute(()->{
+    try(InputStream in=appCtx.getContentResolver().openInputStream(uri)){
+     if(in==null)throw new IOException("null stream");
      ByteArrayOutputStream buf=new ByteArrayOutputStream();byte[] tmp=new byte[4096];
      for(int n;(n=in.read(tmp))!=-1;){if(buf.size()+n>16384)throw new IOException();buf.write(tmp,0,n);}
      String raw=buf.toString("UTF-8");List<Model.Point> rows=store.loadAll();
-     runOnUiThread(()->{if(!isFinishing()&&!isDestroyed())previewRec(raw,rows);});
-    }catch(Exception ex){runOnUiThread(()->msg(Lang.pick("Couldn't read recommendation; limit is 16 KB","تعذر قراءة التوصية، الحد 16 كيلوبايت")));}
-   }).start();return;
+     runOnUiIfAlive(()->previewRec(raw,rows));
+    }catch(Exception ex){runOnUiIfAlive(()->msg(Lang.pick("Couldn't read recommendation; limit is 16 KB","تعذر قراءة التوصية، الحد 16 كيلوبايت")));}
+   });
+   return;
   }
 
   if (req == REQ_EXPORT_CSV || req == REQ_EXPORT_JSON) {
-   List<Model.Point> rows = store.loadAll();
-   String payload = req == REQ_EXPORT_CSV ? DataCodec.toCsv(rows) : DataCodec.toJson(rows);
-   try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-    if (os == null) throw new IOException("null stream");
-    os.write(payload.getBytes(StandardCharsets.UTF_8));
-    msg(Lang.pick("Exported ","تم تصدير ") + rows.size() + Lang.pick(" samples successfully"," عينة بنجاح"));
-   } catch (Exception e) {
-    msg(Lang.pick("File export failed","فشل تصدير الملف"));
-   }
-  } else if (req == REQ_EXPORT_FULL_BACKUP) {
-   List<Model.Point> rows = store.loadAll();
-   List<ChargeTracker.Session> charges = store.loadCharges();
-   Map<String, AdaptiveAi.ActionRecord> ai = store.loadAiActions();
-   Map<String, String> pols = AppController.getAllPolicies(this);
-   Set<String> wlAdd = AppController.getUserAddedWhitelist(this);
-   Set<String> wlRem = AppController.getUserRemovedWhitelist(this);
-   Map<String, ExperimentEngine.Record> exps = ExperimentStore.loadAll(this);
-   Managed.sync(this);
-   Map<String, SettingsOwnership.Entry> own = store.loadOwnership();
-   BackupCodec.Bundle meta = new BackupCodec.Bundle();
-   meta.appVersion = AppVersion.name(this);
-   meta.deviceModel = Build.MANUFACTURER + " " + Build.MODEL;
-   meta.androidVersion = Build.VERSION.RELEASE;
-   meta.firmwareBuild = Build.DISPLAY;
-   meta.powerMode = Saver.activeMode(this);
-   meta.autopilotLevel = p.getInt("autopilot_level", AutopilotEngine.LEVEL_RECOMMEND);
-   meta.budgetTargetPct = p.getInt("budget_target_pct", 20);
-   meta.budgetChargeHour = p.getInt("budget_charge_hour", 22);
-   meta.autoModeEnabled = p.getBoolean("auto_mode_enabled", false);
-   meta.autoModeLock = p.getBoolean("auto_mode_lock", false);
-   String payload = BackupCodec.exportV3(meta, rows, charges, ai.values(), pols, wlAdd, wlRem, exps.values(), own.values());
-   try{
-    org.json.JSONObject extension=new org.json.JSONObject();
-    extension.put("preferences",new org.json.JSONObject(p.getAll()));
-    extension.put("saving",new org.json.JSONObject(Saver.state(this).getAll()));
-    extension.put("tips",new org.json.JSONObject(TipsEngine.prefs(this).getAll()));
-    extension.put("diagnostics",DiagLog.read(this));
-    extension.put("recommendation",store.lastGptSummary());
-    payload=payload.substring(0,payload.lastIndexOf('}'))+",\"snapshot\":"+extension.toString()+"}";
-   }catch(Exception e){msg(Lang.pick("Couldn't save settings details","تعذر حفظ تفاصيل الإعدادات"));return;}
-   try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-    if (os == null) throw new IOException("null stream");
-    os.write(payload.getBytes(StandardCharsets.UTF_8));
-    msg(Lang.pick("Exported Backup v3 (","تم تصدير Backup v3 (") + rows.size() + Lang.pick(" samples • "," عينة • ") + charges.size() + Lang.pick(" charges • "," شحنة • ") + own.size() + Lang.pick(" managed settings)"," إعداد مُدار)"));
-   } catch (Exception e) {
-    msg(Lang.pick("Full backup export failed","فشل تصدير النسخة الكاملة"));
-   }
-  } else if (req == REQ_IMPORT_FULL_BACKUP) {
-   try (InputStream is = getContentResolver().openInputStream(uri)) {
-    if (is == null) throw new IOException("null stream");
-    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-    byte[] buf = new byte[8192];
-    int n;
-    while ((n = is.read(buf)) > 0 && bos.size() < 8 * 1024 * 1024) bos.write(buf, 0, n);
-    String raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
-    BackupCodec.Bundle bundle = BackupCodec.parse(raw);
-    String preview = Lang.pick("Version: Backup v","نسخة: Backup v") + bundle.backupVersion
-     + (bundle.deviceModel.isEmpty() ? "" : (Lang.pick("\nDevice: ","\nالجهاز: ") + bundle.deviceModel + " / Android " + bundle.androidVersion))
-     + Lang.pick("\n• Samples: ","\n• العينات: ") + bundle.samples.size()
-     + Lang.pick("\n• Charging sessions: ","\n• جلسات الشحن: ") + bundle.charges.size()
-     + Lang.pick("\n• AI actions: ","\n• إجراءات AI: ") + bundle.aiActions.size()
-     + Lang.pick("\n• App policies: ","\n• سياسات التطبيقات: ") + bundle.appPolicies.size()
-     + Lang.pick("\n• Experiments: ","\n• التجارب: ") + bundle.experiments.size()
-     + Lang.pick("\n• Managed settings: ","\n• إعدادات مُدارة: ") + bundle.ownership.size()
-     + Lang.pick("\n\nMeasurements will be imported and available policies and exceptions replaced. Restriction, experiment, and system setting logs are for documentation only.","\n\nسيتم استيراد القياسات واستبدال السياسات والاستثناءات المتاحة. سجل القيود والتجارب وإعدادات النظام للتوثيق فقط.");
-    new AlertDialog.Builder(this)
-     .setTitle(Lang.pick("Preview before import","معاينة قبل الاستيراد"))
-     .setMessage(preview)
-     .setPositiveButton(Lang.pick("Import now","استيراد الآن"), (d, i) -> {
-      int addedSamples = store.importPoints(bundle.samples);
-      int addedCharges = store.importCharges(bundle.charges);
-
-      if (!bundle.appPolicies.isEmpty()) AppController.replacePolicies(this, bundle.appPolicies);
-      if (!bundle.wlAdded.isEmpty() || !bundle.wlRemoved.isEmpty()) AppController.replaceWhitelist(this, bundle.wlAdded, bundle.wlRemoved);
-
-
-      msg(Lang.pick("Imported: ","تم الاستيراد: ") + addedSamples + Lang.pick(" samples • "," عينة • ") + addedCharges + Lang.pick(" charges • "," شحنة • ") + bundle.appPolicies.size() + Lang.pick(" policies"," سياسة"));
-      draw();
-     })
-     .setNegativeButton(Lang.pick("Cancel","إلغاء"), null)
-     .show();
-   } catch (Exception e) {
-    msg(Lang.pick("Full backup import failed","فشل استيراد النسخة الكاملة"));
-   }
-  } else if (req == REQ_IMPORT) {
-   try (InputStream is = getContentResolver().openInputStream(uri)) {
-    if (is == null) throw new IOException("null stream");
-    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-    byte[] buf = new byte[4096];
-    int n;
-    while ((n = is.read(buf)) > 0 && bos.size() < 4 * 1024 * 1024) {
-     bos.write(buf, 0, n);
-    }
-    String raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
-    List<Model.Point> parsed = DataCodec.parseAuto(raw);
-    if (parsed.isEmpty()) {
-     msg(Lang.pick("No valid samples found in file","لم يتم العثور على عينات صالحة في الملف"));
-    } else {
-     int added = store.importPoints(parsed);
-     msg(Lang.pick("Imported ","تم استيراد ") + added + Lang.pick(" new samples (total read: "," عينة جديدة (إجمالي المقروء: ") + parsed.size() + ")");
-    }
-    draw();
-   } catch (Exception e) {
-    msg(Lang.pick("Failed to read file","فشل قراءة الملف"));
-   }
-  } else if (req == REQ_EXPORT_DIAG_ZIP) {
-   msg(Lang.pick("Creating diagnostic archive (PlusUltra-Diagnostics ZIP)…","جارٍ إنشاء ملف التشخيص المضغوط (PulseK-Diagnostics ZIP)…"));
-   final boolean fullMode = diagZipFullMode;diagZipFullMode=false;
-   new Thread(() -> {
+   final boolean asCsv = (req == REQ_EXPORT_CSV);
+   BG_EXECUTOR.execute(() -> {
     try {
-     byte[] zip = DiagnosticZipExporter.buildZip(this, fullMode, !fullMode, BatteryInfo.read(this), lastStats, store.loadAll());
-     try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+     List<Model.Point> rows = store.loadAll();
+     String payload = asCsv ? DataCodec.toCsv(rows) : DataCodec.toJson(rows);
+     try (OutputStream os = appCtx.getContentResolver().openOutputStream(uri)) {
       if (os == null) throw new IOException("null stream");
-      os.write(zip);
+      os.write(payload.getBytes(StandardCharsets.UTF_8));
      }
-     runOnUiThread(() -> msg(Lang.pick("Diagnostic ZIP exported successfully (","تم تصدير ZIP التشخيصي بنجاح (") + Math.round(zip.length / 1024.0) + " KB)"));
+     final int count = rows.size();
+     runOnUiIfAlive(() -> msg(Lang.pick("Exported ","تم تصدير ") + count + Lang.pick(" samples successfully"," عينة بنجاح")));
+    } catch (Exception e) {
+     runOnUiIfAlive(() -> msg(Lang.pick("File export failed","فشل تصدير الملف")));
+    }
+   });
+  } else if (req == REQ_EXPORT_FULL_BACKUP) {
+   BG_EXECUTOR.execute(() -> {
+    try {
+     List<Model.Point> rows = store.loadAll();
+     List<ChargeTracker.Session> charges = store.loadCharges();
+     Map<String, AdaptiveAi.ActionRecord> ai = store.loadAiActions();
+     Map<String, String> pols = AppController.getAllPolicies(appCtx);
+     Set<String> wlAdd = AppController.getUserAddedWhitelist(appCtx);
+     Set<String> wlRem = AppController.getUserRemovedWhitelist(appCtx);
+     Map<String, ExperimentEngine.Record> exps = ExperimentStore.loadAll(appCtx);
+     Managed.sync(appCtx);
+     Map<String, SettingsOwnership.Entry> own = store.loadOwnership();
+     BackupCodec.Bundle meta = new BackupCodec.Bundle();
+     meta.appVersion = AppVersion.name(appCtx);
+     meta.deviceModel = Build.MANUFACTURER + " " + Build.MODEL;
+     meta.androidVersion = Build.VERSION.RELEASE;
+     meta.firmwareBuild = Build.DISPLAY;
+     meta.powerMode = Saver.activeMode(appCtx);
+     meta.autopilotLevel = p.getInt("autopilot_level", AutopilotEngine.LEVEL_RECOMMEND);
+     meta.budgetTargetPct = p.getInt("budget_target_pct", 20);
+     meta.budgetChargeHour = p.getInt("budget_charge_hour", 22);
+     meta.autoModeEnabled = p.getBoolean("auto_mode_enabled", false);
+     meta.autoModeLock = p.getBoolean("auto_mode_lock", false);
+     String payload = BackupCodec.exportV3(meta, rows, charges, ai.values(), pols, wlAdd, wlRem, exps.values(), own.values());
+     try {
+      org.json.JSONObject extension = new org.json.JSONObject();
+      extension.put("preferences", new org.json.JSONObject(p.getAll()));
+      extension.put("saving", new org.json.JSONObject(Saver.state(appCtx).getAll()));
+      extension.put("tips", new org.json.JSONObject(TipsEngine.prefs(appCtx).getAll()));
+      extension.put("diagnostics", DiagLog.read(appCtx));
+      extension.put("recommendation", store.lastGptSummary());
+      payload = payload.substring(0, payload.lastIndexOf('}')) + ",\"snapshot\":" + extension.toString() + "}";
+     } catch (Exception e) {
+      runOnUiIfAlive(() -> msg(Lang.pick("Couldn't save settings details","تعذر حفظ تفاصيل الإعدادات")));
+      return;
+     }
+     try (OutputStream os = appCtx.getContentResolver().openOutputStream(uri)) {
+      if (os == null) throw new IOException("null stream");
+      os.write(payload.getBytes(StandardCharsets.UTF_8));
+     }
+     final int rs = rows.size(), cs = charges.size(), osz = own.size();
+     runOnUiIfAlive(() -> msg(Lang.pick("Exported Backup v3 (","تم تصدير Backup v3 (") + rs + Lang.pick(" samples • "," عينة • ") + cs + Lang.pick(" charges • "," شحنة • ") + osz + Lang.pick(" managed settings)"," إعداد مُدار)")));
+    } catch (Exception e) {
+     runOnUiIfAlive(() -> msg(Lang.pick("Full backup export failed","فشل تصدير النسخة الكاملة")));
+    }
+   });
+  } else if (req == REQ_IMPORT_FULL_BACKUP) {
+   BG_EXECUTOR.execute(() -> {
+    try (InputStream is = appCtx.getContentResolver().openInputStream(uri)) {
+     if (is == null) throw new IOException("null stream");
+     ByteArrayOutputStream bos = new ByteArrayOutputStream();
+     byte[] buf = new byte[8192];
+     int n;
+     while ((n = is.read(buf)) > 0 && bos.size() < 8 * 1024 * 1024) bos.write(buf, 0, n);
+     String raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+     final BackupCodec.Bundle bundle = BackupCodec.parse(raw);
+     final String preview = Lang.pick("Version: Backup v","نسخة: Backup v") + bundle.backupVersion
+      + (bundle.deviceModel.isEmpty() ? "" : (Lang.pick("\nDevice: ","\nالجهاز: ") + bundle.deviceModel + " / Android " + bundle.androidVersion))
+      + Lang.pick("\n• Samples: ","\n• العينات: ") + bundle.samples.size()
+      + Lang.pick("\n• Charging sessions: ","\n• جلسات الشحن: ") + bundle.charges.size()
+      + Lang.pick("\n• AI actions: ","\n• إجراءات AI: ") + bundle.aiActions.size()
+      + Lang.pick("\n• App policies: ","\n• سياسات التطبيقات: ") + bundle.appPolicies.size()
+      + Lang.pick("\n• Experiments: ","\n• التجارب: ") + bundle.experiments.size()
+      + Lang.pick("\n• Managed settings: ","\n• إعدادات مُدارة: ") + bundle.ownership.size()
+      + Lang.pick("\n\nMeasurements will be imported and available policies and exceptions replaced. Restriction, experiment, and system setting logs are for documentation only.","\n\nسيتم استيراد القياسات واستبدال السياسات والاستثناءات المتاحة. سجل القيود والتجارب وإعدادات النظام للتوثيق فقط.");
+     runOnUiIfAlive(() -> new AlertDialog.Builder(this)
+      .setTitle(Lang.pick("Preview before import","معاينة قبل الاستيراد"))
+      .setMessage(preview)
+      .setPositiveButton(Lang.pick("Import now","استيراد الآن"), (d, i) -> BG_EXECUTOR.execute(() -> {
+       int addedSamples = store.importPoints(bundle.samples);
+       int addedCharges = store.importCharges(bundle.charges);
+       if (!bundle.appPolicies.isEmpty()) AppController.replacePolicies(appCtx, bundle.appPolicies);
+       if (!bundle.wlAdded.isEmpty() || !bundle.wlRemoved.isEmpty()) AppController.replaceWhitelist(appCtx, bundle.wlAdded, bundle.wlRemoved);
+       runOnUiIfAlive(() -> {
+        msg(Lang.pick("Imported: ","تم الاستيراد: ") + addedSamples + Lang.pick(" samples • "," عينة • ") + addedCharges + Lang.pick(" charges • "," شحنة • ") + bundle.appPolicies.size() + Lang.pick(" policies"," سياسة"));
+        draw();
+       });
+      }))
+      .setNegativeButton(Lang.pick("Cancel","إلغاء"), null)
+      .show());
+    } catch (Exception e) {
+     runOnUiIfAlive(() -> msg(Lang.pick("Full backup import failed","فشل استيراد النسخة الكاملة")));
+    }
+   });
+  } else if (req == REQ_IMPORT) {
+   BG_EXECUTOR.execute(() -> {
+    try (InputStream is = appCtx.getContentResolver().openInputStream(uri)) {
+     if (is == null) throw new IOException("null stream");
+     ByteArrayOutputStream bos = new ByteArrayOutputStream();
+     byte[] buf = new byte[4096];
+     int n;
+     while ((n = is.read(buf)) > 0 && bos.size() < 4 * 1024 * 1024) {
+      bos.write(buf, 0, n);
+     }
+     String raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+     List<Model.Point> parsed = DataCodec.parseAuto(raw);
+     if (parsed.isEmpty()) {
+      runOnUiIfAlive(() -> {
+       msg(Lang.pick("No valid samples found in file","لم يتم العثور على عينات صالحة في الملف"));
+       draw();
+      });
+     } else {
+      int added = store.importPoints(parsed);
+      final int total = parsed.size();
+      runOnUiIfAlive(() -> {
+       msg(Lang.pick("Imported ","تم استيراد ") + added + Lang.pick(" new samples (total read: "," عينة جديدة (إجمالي المقروء: ") + total + ")");
+       draw();
+      });
+     }
+    } catch (Exception e) {
+     runOnUiIfAlive(() -> msg(Lang.pick("Failed to read file","فشل قراءة الملف")));
+    }
+   });
+  } else if (req == REQ_EXPORT_DIAG_ZIP_PRIV || req == REQ_EXPORT_DIAG_ZIP_FULL) {
+   msg(Lang.pick("Creating diagnostic archive (PlusUltra-Diagnostics ZIP)…","جارٍ إنشاء ملف التشخيص المضغوط (PulseK-Diagnostics ZIP)…"));
+   final boolean fullMode = (req == REQ_EXPORT_DIAG_ZIP_FULL);
+   BG_EXECUTOR.execute(() -> {
+    try {
+     BatteryStatsParser.Report cached = (lastStats != null && (java.lang.System.currentTimeMillis() - lastStatsTime) <= CACHED_STATS_MAX_AGE_MS) ? lastStats : null;
+     long bytesWritten;
+     try (OutputStream os = appCtx.getContentResolver().openOutputStream(uri)) {
+      if (os == null) throw new IOException("null stream");
+      bytesWritten = DiagnosticZipExporter.writeZip(appCtx, os, fullMode, !fullMode, BatteryInfo.read(appCtx), cached, store.loadAll());
+     }
+     final long kb = Math.round(bytesWritten / 1024.0);
+     runOnUiIfAlive(() -> msg(Lang.pick("Diagnostic ZIP exported successfully (","تم تصدير ZIP التشخيصي بنجاح (") + kb + " KB)"));
     } catch (Exception ex) {
-     runOnUiThread(() -> msg(Lang.pick("Failed to create diagnostic ZIP: ","تعذّر إنشاء ZIP التشخيصي: ") + ex.getMessage()));
+     runOnUiIfAlive(() -> msg(Lang.pick("Failed to create diagnostic ZIP: ","تعذّر إنشاء ZIP التشخيصي: ") + ex.getMessage()));
     }
-   }).start();
+   });
   } else if (req == REQ_IMPORT_BATTERYSTATS) {
-   try (InputStream is = getContentResolver().openInputStream(uri)) {
-    if (is == null) throw new IOException("null stream");
-    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-    byte[] buf = new byte[8192];
-    int n;
-    while ((n = is.read(buf)) > 0 && bos.size() < 4 * 1024 * 1024) {
-     bos.write(buf, 0, n);
+   BG_EXECUTOR.execute(() -> {
+    try (InputStream is = appCtx.getContentResolver().openInputStream(uri)) {
+     if (is == null) throw new IOException("null stream");
+     ByteArrayOutputStream bos = new ByteArrayOutputStream();
+     byte[] buf = new byte[8192];
+     int n;
+     while ((n = is.read(buf)) > 0 && bos.size() < 4 * 1024 * 1024) {
+      bos.write(buf, 0, n);
+     }
+     String raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+     BatteryStatsParser.Report rep = BatteryStatsParser.parse(raw, appCtx.getPackageName());
+     if (!rep.hasData()) {
+      runOnUiIfAlive(() -> {
+       msg(Lang.pick("File does not contain a valid batterystats report","الملف لا يحتوي على تقرير batterystats صالح"));
+       draw();
+      });
+     } else {
+      if (lastStats != null) prevStats = lastStats;
+      lastStats = rep;
+      // Imported reports are for display only.
+      lastRawBsHeader = firstLines(raw, 12);
+      lastStatsSource = Lang.pick("Imported file","ملف مستورد");
+      lastStatsTime = java.lang.System.currentTimeMillis();
+      final int appsCnt = rep.topApps.size(), locksCnt = rep.partialLocks.size();
+      runOnUiIfAlive(() -> {
+       activeTab = 3; detail = true;
+       msg(Lang.pick("Report analyzed: ","تم تحليل التقرير: ") + appsCnt + Lang.pick(" apps • "," تطبيق • ") + locksCnt + " wakelock");
+       draw();
+      });
+     }
+    } catch (Exception e) {
+     runOnUiIfAlive(() -> msg(Lang.pick("Failed to read batterystats report","فشل قراءة تقرير batterystats")));
     }
-    String raw = new String(bos.toByteArray(), StandardCharsets.UTF_8);
-    BatteryStatsParser.Report rep = BatteryStatsParser.parse(raw, getPackageName());
-    if (!rep.hasData()) {
-     msg(Lang.pick("File does not contain a valid batterystats report","الملف لا يحتوي على تقرير batterystats صالح"));
-    } else {
-     if (lastStats != null) prevStats = lastStats;
-     lastStats = rep;
-     // Imported reports are for display only.
-     lastRawBsHeader = firstLines(raw, 12);
-     lastStatsSource = Lang.pick("Imported file","ملف مستورد");
-     lastStatsTime = java.lang.System.currentTimeMillis();
-     activeTab = 3;detail=true;
-     msg(Lang.pick("Report analyzed: ","تم تحليل التقرير: ") + rep.topApps.size() + Lang.pick(" apps • "," تطبيق • ") + rep.partialLocks.size() + " wakelock");
-    }
-    draw();
-   } catch (Exception e) {
-    msg(Lang.pick("Failed to read batterystats report","فشل قراءة تقرير batterystats"));
-   }
+   });
   }
  }
 
@@ -703,13 +795,14 @@ public class Main extends Activity {
  void beginPause(){
   if(pending==null)return;
   try{
-   if(LinkPause.occupied(this)){msg(Lang.pick("A VPN is already active","فيه VPN شغال بالفعل"));return;}
+   if(!LinkPause.eligible(this,pending)){pending=null;msg(Lang.pick("This app is not eligible for temporary pause","هذا التطبيق غير مؤهل لإيقاف الاتصال المؤقت"));return;}
+   if(LinkPause.occupied(this)){pending=null;msg(Lang.pick("A VPN is already active","فيه VPN شغال بالفعل"));return;}
    Intent consent=android.net.VpnService.prepare(this);
    if(consent!=null){startActivityForResult(consent,904);return;}
    startForegroundService(new Intent(this,LinkPause.class).setAction("pause").putExtra("target",pending));
    pending=null;
-   content.postDelayed(()->{if(!isDestroyed()){((ScrollView)content.getParent()).scrollTo(0,0);draw();}},900);
-  }catch(Exception ex){msg(Lang.pick("Couldn't start connection control","تعذّر تشغيل التحكم في الاتصال"));}
+   content.postDelayed(()->{if(isUiAlive()){((ScrollView)content.getParent()).scrollTo(0,0);draw();}},900);
+  }catch(Exception ex){pending=null;msg(Lang.pick("Couldn't start connection control","تعذّر تشغيل التحكم في الاتصال"));}
  }
  public void onRequestPermissionsResult(int code,String[] perms,int[] results){
   super.onRequestPermissionsResult(code,perms,results);
@@ -810,7 +903,7 @@ public class Main extends Activity {
  }
  static void feed(History h,android.app.usage.UsageEvents.Event e){h.add(e.getTimeStamp(),e.getEventType(),e.getPackageName(),e.getClassName());}
 
- protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putInt("tab",activeTab);out.putBoolean("detail",detail);}
+ protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putInt("tab",activeTab);out.putBoolean("detail",detail);if(pending!=null)out.putString("pending_vpn_pkg",pending);}
  protected void attachBaseContext(Context c){
   android.content.res.Configuration cfg=new android.content.res.Configuration(c.getResources().getConfiguration());
   Lang.ar=prefs(c).getBoolean("plus_arabic",false);
@@ -910,24 +1003,39 @@ public class Main extends Activity {
   try{renderPage();}catch(RuntimeException|LinkageError ex){recovery(report(ex));}
  }
  private void renderPage() {
-  version++;
-  sample(this);
-  Saver.run(this,false);
-  syncBrightnessState();
+  final int gen = ++version;
+  final int tab = activeTab;
+  final boolean showDetail = detail;
+  final Context appCtx = getApplicationContext();
   renderTabs();
-  content.removeAllViews();
-  restoreButton();
-
-  BatteryInfo.Snapshot snap = BatteryInfo.read(this);
-  List<Model.Point> rows = store.loadAll();
-
-  if(!detail){dashboard(snap,rows);return;}
-  button(content,tr("Back to summary","رجوع للملخص"),MINT,CARD_BG,BORDER,()->jump(activeTab,false));
-  if (activeTab == 0) drawOverview(snap, rows);
-  else if (activeTab == 1) drawAutopilotTab(snap, rows);
-  else if (activeTab == 2) drawApplicationsTab(snap, rows);
-  else if (activeTab == 3) drawAnalytics(snap, rows);
-  else drawSettingsTab(snap, rows);
+  BG_EXECUTOR.execute(() -> {
+   sample(appCtx);
+   Saver.run(appCtx, false);
+   final BatteryInfo.Snapshot snap = BatteryInfo.read(appCtx);
+   final List<Model.Point> rows = store.loadAll();
+   final List<ChargeTracker.Session> charges = (showDetail && tab == 3) ? store.loadCharges() : Collections.emptyList();
+   final LocalMl.ModelState mlState = (showDetail && tab == 3) ? LocalMl.evaluateAll(rows) : null;
+   runOnUiIfAlive(() -> {
+    if (gen != version || recovering || content == null) return;
+    try {
+     renderCharges = charges;
+     renderMlState = mlState;
+     syncBrightnessState();
+     renderTabs();
+     content.removeAllViews();
+     restoreButton();
+     if (!showDetail) { dashboard(snap, rows); return; }
+     button(content, tr("Back to summary","رجوع للملخص"), MINT, CARD_BG, BORDER, () -> jump(activeTab, false));
+     if (activeTab == 0) drawOverview(snap, rows);
+     else if (activeTab == 1) drawAutopilotTab(snap, rows);
+     else if (activeTab == 2) drawApplicationsTab(snap, rows);
+     else if (activeTab == 3) drawAnalytics(snap, rows);
+     else drawSettingsTab(snap, rows);
+    } catch (RuntimeException | LinkageError ex) {
+     recovery(report(ex));
+    }
+   });
+  });
  }
 
  private void changeSaver(){
@@ -938,10 +1046,16 @@ public class Main extends Activity {
     .setNegativeButton(Lang.pick("Back","رجوع"),null).show();return;
   }
   if(Saver.active(this)){
-   boolean auto=Saver.state(this).getBoolean("started",false);
-   Saver.run(this,true);
-   if(!Saver.active(this)&&auto&&p.getBoolean("enabled",false))toggleLearning();
-   else draw();
+   final boolean auto=Saver.state(this).getBoolean("started",false);
+   final Context appCtx=getApplicationContext();
+   BG_EXECUTOR.execute(()->{
+    Saver.run(appCtx,true);
+    final boolean stopped=!Saver.active(appCtx);
+    runOnUiIfAlive(()->{
+     if(stopped&&auto&&p.getBoolean("enabled",false))toggleLearning();
+     else draw();
+    });
+   });
    return;
   }
   new AlertDialog.Builder(this).setTitle(Lang.pick("Enable Adaptive Saver","تفعيل التوفير المتكيّف"))
@@ -1037,7 +1151,6 @@ public class Main extends Activity {
    clp.setMarginEnd(dp(6));
    chip.setOnClickListener(v -> {
     Saver.setMode(this, mId);
-    if (Saver.active(this)) Saver.run(this, false);
     draw();
    });
    strip.addView(chip, clp);
@@ -1334,7 +1447,9 @@ public class Main extends Activity {
   new AlertDialog.Builder(this).setTitle(Lang.pick("Preview report","معاينة التقرير")).setMessage(report)
    .setPositiveButton(Lang.pick("Share","مشاركة"),(d,i)->launch(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,report),Lang.pick("Share with ChatGPT","شارك مع ChatGPT"))))
    .setNegativeButton(Lang.pick("Cancel","إلغاء"),null).setNeutralButton(Lang.pick("Save","حفظ"),(d,i)->new AlertDialog.Builder(this).setItems(new String[]{"TXT","JSON"},(x,k)->{
-    reportPayload=k==0?report:"{\"report\":"+org.json.JSONObject.quote(report)+"}";
+    String outBody=k==0?report:"{\"report\":"+org.json.JSONObject.quote(report)+"}";
+    reportPayload=outBody;
+    savePendingReport(outBody);
     requestExport(981,k==0?"text/plain":"application/json",k==0?"PulseK.txt":"PulseK.json");
    }).show()).show();
  }
@@ -1362,7 +1477,7 @@ public class Main extends Activity {
      Object v=a.getValue();String k=a.getKey();
      if(v instanceof Integer)e.putInt(k,(Integer)v);else if(v instanceof Boolean)e.putBoolean(k,(Boolean)v);else e.remove(k);
     }
-    if(e.commit()){u.edit().clear().apply();if(Saver.active(this))Saver.run(this,false);draw();}
+    if(e.commit()){u.edit().clear().apply();draw();}
    }).setNegativeButton(Lang.pick("Cancel","إلغاء"),null).show();
  }
  private void addReports(LinearLayout panel,List<Model.Point> rows,boolean names){
@@ -1436,7 +1551,6 @@ public class Main extends Activity {
   sum.append(" skipped=").append(rejected);
   if(!rec.appBuckets.isEmpty())sum.append("manual app review=").append(rec.appBuckets.size());
   store.logGptAction(java.lang.System.currentTimeMillis(), sum.toString().trim(), prevMode, beforeRate, "applied");
-  if (Saver.active(this)) Saver.run(this, false);
   msg(Lang.pick("Preferences saved. Failed or conflicting system settings ","تم حفظ التفضيلات. إعدادات نظام متعذرة أو متعارضة ")+rejected+Lang.pick(" • Apps for manual review"," • التطبيقات للمراجعة اليدوية"));
   draw();
  }
@@ -1656,7 +1770,6 @@ public class Main extends Activity {
     p.edit().putBoolean("exp_auto_advance",false).apply();
     if(ExperimentStore.loadActive(this)!=null&&!ExperimentStore.abortActive(this))msg(Lang.pick("Couldn't restore experiment; check permissions","تعذر استرجاع التجربة، راجع الأذونات"));
    }
-   if (Saver.active(this)) Saver.run(this, false);
    draw();
   });
   apCard.addView(text(Lang.pick("Level applies to AI Autopilot mode. App restrictions require your confirmation, and Emergency Stop halts automatic changes in all modes.","المستوى يخص وضع AI Autopilot. تقييد التطبيقات يحتاج تأكيدك، وإيقاف الطوارئ يوقف التغييرات الآلية في كل الأوضاع."),11,MUTED,false,Gravity.START));
@@ -1666,7 +1779,7 @@ public class Main extends Activity {
     AutopilotEngine.levelLabelAr(2), AutopilotEngine.levelLabelAr(3)
    };
    new AlertDialog.Builder(this).setTitle(Lang.pick("Autopilot autonomy level","مستوى استقلالية الطيار الآلي")).setSingleChoiceItems(names, apLevel, (d, which) -> {
-    p.edit().putInt("autopilot_level", which).apply();if(Saver.active(this))Saver.run(this,false);
+    p.edit().putInt("autopilot_level", which).apply();
     d.dismiss(); draw();
    }).show();
   });
@@ -1726,12 +1839,12 @@ public class Main extends Activity {
   dzCard.addView(text(Lang.pick("Creates a PlusUltra-Diagnostics ZIP directly on your phone via Shizuku or granted permissions (no auto-upload).","يُنشئ ملف PulseK-Diagnostics ZIP على هاتفك مباشرة عبر Shizuku أو الصلاحيات المتاحة (بدون أي رفع تلقائي)."), 11, WHITE, false, Gravity.START));
   button(dzCard, Lang.pick("Export full diagnostic report (privacy-friendly)","تصدير تقرير التشخيص الكامل (خصوصية عالية)"), BG_DARK, MINT, 0, () -> {
    new AlertDialog.Builder(this).setTitle(Lang.pick("Privacy summary","ملخص الخصوصية")).setMessage(Lang.pick("Device info, permissions, drain summaries, and settings without app names or raw system reports.","بيانات الجهاز والصلاحيات وملخصات الاستهلاك والإعدادات، بدون أسماء التطبيقات أو تقارير النظام الخام.")).setNegativeButton(Lang.pick("Cancel","إلغاء"),null).setPositiveButton(Lang.pick("Save","حفظ"),(d,i)->{
-    diagZipFullMode=false;requestExport(REQ_EXPORT_DIAG_ZIP,"application/zip","PulseK-Diagnostics-privacy.zip");
+    requestExport(REQ_EXPORT_DIAG_ZIP_PRIV,"application/zip","PulseK-Diagnostics-privacy.zip");
    }).show();
   });
   button(dzCard, Lang.pick("Export full diagnostic report (Full developer)","تصدير تقرير التشخيص الكامل (للمطور Full)"), WHITE, CARD_BG, BORDER, () -> {
    new AlertDialog.Builder(this).setTitle(Lang.pick("Private developer report","تقرير المطور الخاص")).setMessage(Lang.pick("Includes app names, alarm/job/wakelock logs, and raw system reports. Logs may contain personal info. Save locally and review before sharing.","يتضمن أسماء التطبيقات وسجلات المنبهات والمهام وأقفال التنبيه وتقارير النظام الخام. قد تحتوي السجلات على معلومات شخصية. احفظه محليًا وراجعه قبل المشاركة.")).setNegativeButton(Lang.pick("Cancel","إلغاء"),null).setPositiveButton(Lang.pick("Choose save location","اختيار مكان الحفظ"),(d,w)->{
-    diagZipFullMode=true;requestExport(REQ_EXPORT_DIAG_ZIP,"application/zip","PulseK-Diagnostics-full.zip");
+    requestExport(REQ_EXPORT_DIAG_ZIP_FULL,"application/zip","PulseK-Diagnostics-full.zip");
    }).show();
   });
   int[] dc = DiagLog.counts(this);
@@ -1835,7 +1948,6 @@ public class Main extends Activity {
    autoModeOn, true, () -> {
     if (!autoModeOn) p.edit().putInt("fallback_power_mode", Saver.activeMode(this)).apply();
     p.edit().putBoolean("auto_mode_enabled", !autoModeOn).apply();
-    if (Saver.active(this)) Saver.run(this, false);
     draw();
    });
   boolean modeLocked = p.getBoolean("auto_mode_lock", false);
@@ -2375,8 +2487,9 @@ public class Main extends Activity {
   IntervalEngine.Summary pSum = IntervalEngine.summarize(rows, anNow - (long) selectedPeriodHrs * 3600000L);
   WakelockEngine.Report wlRep = WakelockEngine.analyze(bs);
   IdleAnalyzer.IdleReport idRep = IdleAnalyzer.analyze(bs, wlRep.totalWakeups);
-  ChargeTracker.HealthSummary chSumTmp = ChargeTracker.summarize(store.loadCharges());
-  ConfidenceEngine.Matrix cm = ConfidenceEngine.evaluate(pSum, bs, chSumTmp.validSessions, LocalMl.evaluateAll(rows).tests, ExperimentStore.loadAll(this).size(), Math.min(rows.size() / 2, 10));
+  ChargeTracker.HealthSummary chSumTmp = ChargeTracker.summarize(renderCharges);
+  int mlTestsCount = renderMlState != null ? renderMlState.tests : 0;
+  ConfidenceEngine.Matrix cm = ConfidenceEngine.evaluate(pSum, bs, chSumTmp.validSessions, mlTestsCount, ExperimentStore.loadAll(this).size(), Math.min(rows.size() / 2, 10));
   LinearLayout cfCard = card(content, CARD_BG, 14, 12, 10);
   cfCard.addView(text(Lang.pick("Confidence & data quality matrix (10 independent metrics)","مصفوفة الثقة وجودة البيانات (10 مؤشرات مستقلة)"), 14, TEAL, true, Gravity.START));
   String cfTxt = Lang.pick("• Overall drain: ","• الاستهلاك العام: ") + ConfidenceEngine.labelAr(cm.overallDrain.level) + " (" + cm.overallDrain.scorePct + "%)"
@@ -2436,7 +2549,7 @@ public class Main extends Activity {
   ivTv.setPadding(0, dp(5), 0, 0);
   ivCard.addView(ivTv);
 
-  ChargeTracker.HealthSummary chSum = ChargeTracker.summarize(store.loadCharges());
+  ChargeTracker.HealthSummary chSum = ChargeTracker.summarize(renderCharges);
   SavingsCalculator.Report savRep = SavingsCalculator.calculate(
    rows, TipsEngine.appliedAt(this), chSum.medianCapacityMah > 0 ? chSum.medianCapacityMah : -1,
    -1 // Whole-device observations already include Plus Ultra.
@@ -2517,7 +2630,7 @@ public class Main extends Activity {
   dashCard.addView(dashTv);
 
   // 1.75) Local ML Leaderboard & Best Settings per Time Slot
-  LocalMl.ModelState mlSt = LocalMl.evaluateAll(rows);
+  LocalMl.ModelState mlSt = renderMlState != null ? renderMlState : new LocalMl.ModelState();
   LinearLayout mlCard = card(content, CARD_BG, 14, 12, 10);
   mlCard.addView(text(Lang.pick("Local AI (Local ML)","الذكاء الاصطناعي المحلي (Local ML)"), 15, TEAL, true, Gravity.START));
   StringBuilder mlb = new StringBuilder();
@@ -2653,7 +2766,7 @@ public class Main extends Activity {
   onCard.addView(onView);
 
   // Battery Health & Charging Sessions card
-  List<ChargeTracker.Session> charges = store.loadCharges();
+  List<ChargeTracker.Session> charges = renderCharges;
   ChargeTracker.HealthSummary hs = ChargeTracker.summarize(charges);
   LinearLayout chCard = card(content, CARD_BG, 14, 12, 10);
   chCard.addView(text(Lang.pick("Battery health & charge history","صحة البطارية وسجل الشحن"), 14, MINT, true, Gravity.START));
