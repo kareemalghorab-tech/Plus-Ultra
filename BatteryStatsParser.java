@@ -17,12 +17,18 @@ class BatteryStatsParser {
   final String uid;
   final String label;
   double mah; // UNKNOWN (-1) when unavailable, never falsely reported as 0.0
+  double fgMah = UNKNOWN; // Foreground mAh when explicitly reported in dump
+  double bgMah = UNKNOWN; // Background mAh when explicitly reported in dump
   final boolean sharedUid;
   final boolean restrictable;
+  final boolean isSystemUid;
+  final int uidKind;
   final String attributionConfidence; // "high", "low", "none"
+  final double attributionScore;      // 0.0..1.0 honest attribution quality score
   final String limitationNote;
   final List<String> packages;
   double sharePct = UNKNOWN;
+  boolean backgroundEvidence = false;
   long fgMs = 0;
   long cpuMs = 0;
   long wakelockMs = 0;
@@ -34,15 +40,21 @@ class BatteryStatsParser {
   long mobileRadioMs = 0;
 
   AppDrain(String uid, String label, double mah) {
-   this(uid, label, mah, false, true, "high", "", Collections.emptyList());
+   this(uid, label, mah, false, true, "high", "", Collections.emptyList(), false, UidResolver.KIND_APP, mah > 0 ? 0.75 : 0.0);
   }
 
   AppDrain(String uid, String label, double mah, boolean sharedUid) {
-   this(uid, label, mah, sharedUid, !sharedUid, sharedUid ? "low" : "high", "", Collections.emptyList());
+   this(uid, label, mah, sharedUid, !sharedUid, sharedUid ? "low" : "high", "", Collections.emptyList(), false, UidResolver.KIND_APP, sharedUid ? 0.25 : (mah > 0 ? 0.75 : 0.0));
   }
 
   AppDrain(String uid, String label, double mah, boolean sharedUid, boolean restrictable,
            String attributionConfidence, String limitationNote, List<String> packages) {
+   this(uid, label, mah, sharedUid, restrictable, attributionConfidence, limitationNote, packages, false, UidResolver.KIND_APP, "high".equals(attributionConfidence) ? 0.75 : ("low".equals(attributionConfidence) ? 0.25 : 0.0));
+  }
+
+  AppDrain(String uid, String label, double mah, boolean sharedUid, boolean restrictable,
+           String attributionConfidence, String limitationNote, List<String> packages,
+           boolean isSystemUid, int uidKind, double attributionScore) {
    this.uid = uid;
    this.label = label;
    this.mah = mah;
@@ -51,6 +63,9 @@ class BatteryStatsParser {
    this.attributionConfidence = attributionConfidence == null ? "none" : attributionConfidence;
    this.limitationNote = limitationNote == null ? "" : limitationNote;
    this.packages = packages == null ? Collections.emptyList() : packages;
+   this.isSystemUid = isSystemUid;
+   this.uidKind = uidKind;
+   this.attributionScore = Math.max(0.0, Math.min(1.0, attributionScore));
   }
  }
 
@@ -113,13 +128,21 @@ class BatteryStatsParser {
 
  static class DiffResult {
   final boolean resetDetected;
+  final boolean epochVerified;
+  final String resetReason;
   final double deltaTimeHrs;
   final double deltaSelfMah;
   final List<AppDrain> deltaApps = new ArrayList<>();
   final List<AppDrain> pairedApps=new ArrayList<>();
 
   DiffResult(boolean resetDetected, double deltaTimeHrs, double deltaSelfMah) {
+   this(resetDetected, false, resetDetected ? "reset" : "", deltaTimeHrs, deltaSelfMah);
+  }
+
+  DiffResult(boolean resetDetected, boolean epochVerified, String resetReason, double deltaTimeHrs, double deltaSelfMah) {
    this.resetDetected = resetDetected;
+   this.epochVerified = epochVerified;
+   this.resetReason = resetReason == null ? "" : resetReason;
    this.deltaTimeHrs = deltaTimeHrs;
    this.deltaSelfMah = deltaSelfMah;
   }
@@ -127,14 +150,16 @@ class BatteryStatsParser {
 
  private static final String NUM = "([\\d.,]+(?:[eE][+-]?\\d+)?)";
  private static final Pattern P_DUR_TOKEN = Pattern.compile("(?<![0-9-])(\\d+)(ms|d|h|m|s)");
- private static final Pattern P_UID_EST = Pattern.compile("^\\s*(?i:uid)\\s+(u\\d+[ai]\\d+|\\d+):\\s*" + NUM);
- private static final Pattern P_PARTIAL_WL = Pattern.compile("^\\s*Wake lock\\s+(u\\d+[ai]\\d+|\\d+)\\s+(.+?):\\s*([\\dhms]+(?:\\s+[\\dhms]+)*)\\s*\\((\\d+)\\s*times\\)");
+ private static final Pattern P_UID_EST = Pattern.compile("^\\s*(?i:uid)\\s+(u\\d+[ais]\\d+|\\d+):\\s*" + NUM);
+ private static final Pattern P_UID_FG_MAH = Pattern.compile("\\bfg:\\s*" + NUM);
+ private static final Pattern P_UID_BG_MAH = Pattern.compile("\\bbg:\\s*" + NUM);
+ private static final Pattern P_PARTIAL_WL = Pattern.compile("^\\s*Wake lock\\s+(u\\d+[ais]\\d+|\\d+)\\s+(.+?):\\s*([\\dhms]+(?:\\s+[\\dhms]+)*)\\s*\\((\\d+)\\s*times\\)");
  private static final Pattern P_KERNEL_WL = Pattern.compile("^\\s*Kernel Wake lock\\s+(.+?):\\s*([\\dhms]+(?:\\s+[\\dhms]+)*)\\s*\\((\\d+)\\s*times\\)");
  private static final Pattern P_TIME_ON_BAT = Pattern.compile("Time on battery:\\s*([\\ddhms\\s]+?)(?:\\([\\d.,]+%\\)\\s*)?realtime,\\s*([\\ddhms\\s]+?)(?:\\([\\d.,]+%\\)\\s*)?uptime");
  private static final Pattern P_SCREEN_OFF = Pattern.compile("Time on battery screen off:\\s*([\\ddhms\\s]+?)(?:\\([\\d.,]+%\\)\\s*)?realtime(?:,\\s*([\\ddhms\\s]+?)(?:\\([\\d.,]+%\\)\\s*)?uptime)?");
  private static final Pattern P_DOZE = Pattern.compile("Time on battery screen doze:\\s*([\\dhms\\s]+?)\\(");
  private static final Pattern P_OFF_DISCHARGE = Pattern.compile("Screen off discharge:\\s*" + NUM + "%");
- private static final Pattern P_UID_HEADER = Pattern.compile("^\\s*(u\\d+[ai]\\d+|\\d+):$");
+ private static final Pattern P_UID_HEADER = Pattern.compile("^\\s*(u\\d+[ais]\\d+|\\d+):$");
  private static final Pattern P_PKG_LINE = Pattern.compile("^\\s*Apk\\s+([a-zA-Z0-9_.]+):");
  private static final Pattern P_WAKEUP_ALARM = Pattern.compile("^\\s*Wakeup alarm\\s+(.+?):\\s*(\\d+)\\s*times");
  private static final Pattern P_SIG_LINE = Pattern.compile("^\\s*(none|poor|moderate|good|great)\\s+([\\dhms\\s]+?)\\(" + NUM + "%\\)");
@@ -180,7 +205,7 @@ class BatteryStatsParser {
    return parseCheckin(lines, selfPkg, r);
   }
 
-  boolean global=false; double drainLimit=Double.MAX_VALUE;
+  boolean global=false;
   boolean inEstimated = false, inPartial = false, inKernel = false, inSignal = false;
   String curUidSection = null;
   double weakPctSum = 0;
@@ -268,7 +293,7 @@ class BatteryStatsParser {
     if(trimmed.equals("Global")) {global=true; continue;}
     if(trimmed.contains("Computed drain:")) {
      Matcher limit=Pattern.compile("Computed drain:\\s*([0-9.]+)").matcher(trimmed);
-     if(limit.find()&&safeDouble(limit.group(1))>0) {r.totalEstMah=safeDouble(limit.group(1)); drainLimit=r.totalEstMah*1.01;}
+     if(limit.find()&&safeDouble(limit.group(1))>0) r.totalEstMah=safeDouble(limit.group(1));
     }
     if(trimmed.startsWith("(")||trimmed.regionMatches(true,0,"uid ",0,4))global=false;
     if(global) {
@@ -281,10 +306,24 @@ class BatteryStatsParser {
     if (m.find()) {
      String uid = m.group(1);
      double mah = safeDouble(m.group(2));
-     if (mah > 0.05 && mah<=drainLimit) {
+     if (mah > 0.05) {
       AppDrain existing = appMap.get(uid);
-      if(existing==null)appMap.put(uid,new AppDrain(uid,uid,mah));
-      else if(mah>existing.mah)existing.mah=mah;
+      if (existing == null) {
+       existing = new AppDrain(uid, uid, mah);
+       appMap.put(uid, existing);
+      } else if (mah > existing.mah) {
+       existing.mah = mah;
+      }
+      Matcher fgm = P_UID_FG_MAH.matcher(line);
+      if (fgm.find()) {
+       double fg = safeDouble(fgm.group(1));
+       if (fg >= 0) existing.fgMah = existing.fgMah < 0 ? fg : Math.max(existing.fgMah, fg);
+      }
+      Matcher bgm = P_UID_BG_MAH.matcher(line);
+      if (bgm.find()) {
+       double bg = safeDouble(bgm.group(1));
+       if (bg >= 0) existing.bgMah = existing.bgMah < 0 ? bg : Math.max(existing.bgMah, bg);
+      }
      }
     } else if (trimmed.startsWith("Screen:")) r.screenMah = extractFirstNumberAfterColon(trimmed);
     else if (trimmed.startsWith("Cell standby:") || trimmed.startsWith("Mobile radio:")) {
@@ -405,57 +444,120 @@ class BatteryStatsParser {
     r.realtimeMs = safeLong(f[5]);
     r.uptimeMs = safeLong(f[6]);
     r.timeOnBatteryMs = r.realtimeMs;
-    r.screenOffMs = f.length>=12?safeLong(f[10]):0;
-    r.screenOffAwakeMs = f.length>=12?safeLong(f[11]):-1;
+    if (f.length >= 10) {
+     long startClock = safeLong(f[9]);
+     if (startClock >= 1_000_000_000_000L) r.epoch = "checkin:" + startClock;
+    }
+    r.screenOffMs = f.length >= 12 ? safeLong(f[10]) : 0;
+    r.screenOffAwakeMs = f.length >= 12 ? safeLong(f[11]) : -1;
    } else if ("pwi".equals(sec) && f.length >= 6 && "uid".equals(f[4])) {
     double mah = safeDouble(f[5]);
-    if (mah > 0.05) { AppDrain old=appMap.get(uid);AppDrain now=new AppDrain(uid,uid,mah);if(old!=null){now.wakelockMs=old.wakelockMs;now.wakelockCount=old.wakelockCount;}appMap.put(uid,now); }
+    if (mah > 0.05) {
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     if (mah > ad.mah) ad.mah = mah;
+    }
    } else if ("wl".equals(sec) && f.length >= 8) {
-    int k=6;while(k<f.length&&!"p".equals(f[k]))k++;
-    if(k+1>=f.length)continue;
-    long dur=safeLong(f[k-1]);int cnt=safeInt(f[k+1]);
-    if (dur > 0) {
+    int k = 6; while (k < f.length && !"p".equals(f[k])) k++;
+    if (k + 1 >= f.length) continue;
+    long dur = safeLong(f[k - 1]); int cnt = safeInt(f[k + 1]);
+    if (dur > 0 && cnt >= 0) {
      r.partialLocks.add(new WakelockEntry(uid, f[4], dur, cnt, false));
      AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
      ad.wakelockMs += dur;
      ad.wakelockCount += cnt;
+    }
+   } else if ("cpu".equals(sec) && f.length >= 6) {
+    long uMs = Math.max(0L, safeLong(f[4]));
+    long sMs = Math.max(0L, safeLong(f[5]));
+    if (uMs + sMs > 0) {
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     ad.cpuMs += uMs + sMs;
+    }
+   } else if ("fg".equals(sec) && f.length >= 5) {
+    long fgMs = Math.max(0L, safeLong(f[4]));
+    if (fgMs > 0) {
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     ad.fgMs += fgMs;
+    }
+   } else if ("jb".equals(sec) && f.length >= 7) {
+    int cnt = Math.max(0, safeInt(f[6]));
+    if (cnt > 0) {
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     ad.jobCount += cnt;
+    }
+   } else if ("wua".equals(sec) && f.length >= 6) {
+    int cnt = Math.max(0, safeInt(f[5]));
+    if (cnt > 0) {
+     r.uidAlarms.put(uid, r.uidAlarms.getOrDefault(uid, 0) + cnt);
+    }
+   } else if ("sr".equals(sec) && f.length >= 6) {
+    long dur = Math.max(0L, safeLong(f[5]));
+    if (dur > 0) {
+     AppDrain ad = appMap.computeIfAbsent(uid, key -> new AppDrain(key, key, UNKNOWN));
+     ad.sensorMs += dur;
     }
    }
   }
   return finalizeReport(r, appMap, selfPkg, false, 0);
  }
 
+ private static double computeAttributionScore(UidResolver.UidInfo info, double mah, boolean bgEvidence) {
+  if (info.kind == UidResolver.KIND_ROOT_KERNEL || info.kind == UidResolver.KIND_ISOLATED || info.kind == UidResolver.KIND_UNKNOWN) {
+   return 0.0;
+  }
+  if (info.kind == UidResolver.KIND_SYSTEM) {
+   return info.packages.size() == 1 && mah > 0 ? 0.25 : 0.0;
+  }
+  if (info.sharedGroup) {
+   return mah > 0 ? 0.25 : 0.10;
+  }
+  if (info.packages.size() != 1) return 0.0;
+  if (mah <= 0) return bgEvidence ? 0.35 : 0.0;
+  return bgEvidence ? 0.90 : 0.65;
+ }
+
  private static Report finalizeReport(Report r, Map<String, AppDrain> appMap, String selfPkg, boolean sawSignal, double weakPctSum) {
-  double denominator=r.totalEstMah;
-  if(denominator<=0){denominator=0;for(AppDrain a:appMap.values())if(a.mah>0)denominator+=a.mah;}
-  // Deduplicate by resolved label while preserving highest evidence
-  Map<String, AppDrain> dedupByLabel = new LinkedHashMap<>();
+  // Enforce Computed drain sanity cap AFTER scanning the whole report (BUG-20).
+  double cap = r.totalEstMah > 0 ? r.totalEstMah * 1.01 : Double.MAX_VALUE;
+  double denominator = r.totalEstMah;
+  if (denominator <= 0) {
+   denominator = 0;
+   for (AppDrain a : appMap.values()) if (a.mah > 0 && a.mah <= cap) denominator += a.mah;
+  }
+
+  Map<String, AppDrain> dedupByUid = new LinkedHashMap<>();
   for (AppDrain ad : appMap.values()) {
+   double mah = ad.mah > 0 && ad.mah <= cap ? ad.mah : UNKNOWN;
    UidResolver.UidInfo info = UidResolver.resolve(ad.uid, r.uidToPkgs.get(ad.uid));
-   AppDrain resolved = new AppDrain(ad.uid, info.displayLabel, ad.mah,
-    info.sharedGroup, info.restrictable, info.attributionConfidence, info.limitationNote, info.packages);
+   boolean isSys = info.kind == UidResolver.KIND_SYSTEM || info.kind == UidResolver.KIND_ROOT_KERNEL;
+   int alarms = r.uidAlarms.getOrDefault(ad.uid, 0);
+   boolean bgEv = ad.wakelockMs >= 60000L || alarms >= 5 || ad.jobCount >= 5 || ad.mobileRadioMs >= 60000L || ad.bgMah > 0.5;
+   double attrScore = computeAttributionScore(info, mah, bgEv);
+   AppDrain resolved = new AppDrain(ad.uid, info.displayLabel, mah,
+    info.sharedGroup, info.restrictable, info.attributionConfidence, info.limitationNote, info.packages,
+    isSys, info.kind, attrScore);
+   resolved.fgMah = ad.fgMah >= 0 && ad.fgMah <= cap ? ad.fgMah : UNKNOWN;
+   resolved.bgMah = ad.bgMah >= 0 && ad.bgMah <= cap ? ad.bgMah : UNKNOWN;
+   resolved.backgroundEvidence = bgEv;
    resolved.fgMs = ad.fgMs;
    resolved.cpuMs = ad.cpuMs;
    resolved.wakelockMs = ad.wakelockMs;
    resolved.wakelockCount = ad.wakelockCount;
-   resolved.alarmWakeups = r.uidAlarms.getOrDefault(ad.uid, 0);
+   resolved.alarmWakeups = alarms;
    resolved.jobCount = ad.jobCount;
    resolved.sensorMs = ad.sensorMs;
    resolved.gpsMs = ad.gpsMs;
    resolved.mobileRadioMs = ad.mobileRadioMs;
-   if (denominator > 0 && ad.mah > 0) resolved.sharePct = (ad.mah / denominator) * 100.0;
-   if (selfPkg != null && info.packages.contains(selfPkg) && !info.sharedGroup && ad.mah > 0) {
-    r.pulseKSelfMah = ad.mah;
+   if (denominator > 0 && mah > 0) resolved.sharePct = (mah / denominator) * 100.0;
+   if (selfPkg != null && info.packages.contains(selfPkg) && !info.sharedGroup && mah > 0) {
+    r.pulseKSelfMah = mah;
    }
    // Filter out meaningless 0/unknown entries unless they have real wakelock/alarm/CPU evidence
    boolean meaningful = resolved.mah > 0.1 || resolved.wakelockMs >= 60000L || resolved.alarmWakeups >= 5 || resolved.cpuMs >= 60000L;
    if (!meaningful) continue;
-   AppDrain prev = dedupByLabel.get(resolved.label);
-   if (prev == null || resolved.mah > prev.mah) {
-    dedupByLabel.put(resolved.label, resolved);
-   }
+   dedupByUid.put(resolved.uid, resolved);
   }
-  r.topApps.addAll(dedupByLabel.values());
+  r.topApps.addAll(dedupByUid.values());
   r.topApps.sort((a, b) -> {
    int c = Double.compare(b.mah, a.mah);
    return c != 0 ? c : Long.compare(b.wakelockMs, a.wakelockMs);
@@ -476,30 +578,60 @@ class BatteryStatsParser {
 
  static DiffResult diff(Report prev, Report cur) {
   if (prev == null || cur == null || !prev.hasData() || !cur.hasData()) {
-   return new DiffResult(true, 0, UNKNOWN);
+   return new DiffResult(true, false, "missing_snapshot", 0, UNKNOWN);
   }
-  if (!prev.epoch.equals(cur.epoch)||prev.truncated||cur.truncated||cur.timeOnBatteryMs<=prev.timeOnBatteryMs||prev.timeOnBatteryMs<=0||!prev.sourceFormat.equals(cur.sourceFormat)) {
-   return new DiffResult(true, cur.timeOnBatteryMs / 3600000.0, cur.pulseKSelfMah);
+  if (!prev.sourceFormat.equals(cur.sourceFormat)) {
+   return new DiffResult(true, false, "format_mismatch", cur.timeOnBatteryMs / 3600000.0, cur.pulseKSelfMah);
   }
+  if (prev.truncated || cur.truncated) {
+   return new DiffResult(true, false, "truncated", cur.timeOnBatteryMs / 3600000.0, cur.pulseKSelfMah);
+  }
+  if (!prev.epoch.equals(cur.epoch)) {
+   return new DiffResult(true, false, "epoch_changed", cur.timeOnBatteryMs / 3600000.0, cur.pulseKSelfMah);
+  }
+  if (prev.timeOnBatteryMs <= 0 || cur.timeOnBatteryMs <= prev.timeOnBatteryMs) {
+   return new DiffResult(true, false, "time_rollback", cur.timeOnBatteryMs / 3600000.0, cur.pulseKSelfMah);
+  }
+  if ((prev.realtimeMs > 0 && cur.realtimeMs < prev.realtimeMs)
+      || (prev.uptimeMs > 0 && cur.uptimeMs < prev.uptimeMs)
+      || (prev.screenOffMs > 0 && cur.screenOffMs < prev.screenOffMs)) {
+   return new DiffResult(true, false, "counter_discontinuity", cur.timeOnBatteryMs / 3600000.0, cur.pulseKSelfMah);
+  }
+  boolean epochVerified = !prev.epoch.isEmpty();
   double dtHrs = Math.max(0, (cur.timeOnBatteryMs - prev.timeOnBatteryMs) / 3600000.0);
-  double dSelf = (prev.pulseKSelfMah >= 0 && cur.pulseKSelfMah >= 0)
-   ? Math.max(0, cur.pulseKSelfMah - prev.pulseKSelfMah) : UNKNOWN;
-  DiffResult dr = new DiffResult(false, dtHrs, dSelf);
+  double dSelf = (prev.pulseKSelfMah >= 0 && cur.pulseKSelfMah >= 0 && cur.pulseKSelfMah >= prev.pulseKSelfMah)
+   ? (cur.pulseKSelfMah - prev.pulseKSelfMah) : UNKNOWN;
+  DiffResult dr = new DiffResult(false, epochVerified, "", dtHrs, dSelf);
   Map<String, AppDrain> pMap = new HashMap<>();
   for (AppDrain a : prev.topApps) pMap.put(a.uid, a);
   for (AppDrain a : cur.topApps) {
    AppDrain p = pMap.get(a.uid);
-   if(p==null||p.mah<0||a.mah<p.mah||!p.label.equals(a.label))continue;
-   if (a.mah < 0) continue;
-   double dMah = a.mah - (p != null && p.mah > 0 ? p.mah : 0);
-   long dWl = a.wakelockMs - (p != null ? p.wakelockMs : 0);
-   if (dWl>=0&&a.alarmWakeups>=p.alarmWakeups) {
-    AppDrain d = new AppDrain(a.uid, a.label, Math.max(0, dMah), a.sharedUid, a.restrictable,
-     a.attributionConfidence, a.limitationNote, a.packages);
-    d.wakelockMs = Math.max(0, dWl);
-    d.alarmWakeups = Math.max(0, a.alarmWakeups - (p != null ? p.alarmWakeups : 0));
-    dr.pairedApps.add(d);if(dMah>=1.0||dWl>=60000L)dr.deltaApps.add(d);
-   }
+   if (p == null || p.mah < 0 || a.mah < 0 || a.mah < p.mah) continue;
+   if (p.sharedUid != a.sharedUid || p.uidKind != a.uidKind || !p.label.equals(a.label)) continue;
+   long dWl = a.wakelockMs - p.wakelockMs;
+   int dAl = a.alarmWakeups - p.alarmWakeups;
+   long dFg = a.fgMs - p.fgMs;
+   long dCpu = a.cpuMs - p.cpuMs;
+   int dJob = a.jobCount - p.jobCount;
+   long dRadio = a.mobileRadioMs - p.mobileRadioMs;
+   if (dWl < 0 || dAl < 0 || dFg < 0 || dCpu < 0 || dJob < 0 || dRadio < 0) continue;
+   double dMah = a.mah - p.mah;
+   AppDrain d = new AppDrain(a.uid, a.label, dMah, a.sharedUid, a.restrictable,
+    a.attributionConfidence, a.limitationNote, a.packages, a.isSystemUid, a.uidKind, a.attributionScore);
+   if (p.fgMah >= 0 && a.fgMah >= p.fgMah) d.fgMah = a.fgMah - p.fgMah;
+   if (p.bgMah >= 0 && a.bgMah >= p.bgMah) d.bgMah = a.bgMah - p.bgMah;
+   d.fgMs = dFg;
+   d.cpuMs = dCpu;
+   d.wakelockMs = dWl;
+   d.wakelockCount = Math.max(0, a.wakelockCount - p.wakelockCount);
+   d.alarmWakeups = dAl;
+   d.jobCount = dJob;
+   d.sensorMs = Math.max(0, a.sensorMs - p.sensorMs);
+   d.gpsMs = Math.max(0, a.gpsMs - p.gpsMs);
+   d.mobileRadioMs = dRadio;
+   d.backgroundEvidence = dWl >= 60000L || dAl >= 5 || dJob >= 5 || dRadio >= 60000L || (d.bgMah > 0.5);
+   dr.pairedApps.add(d);
+   if (dMah >= 1.0 || dWl >= 60000L || dAl >= 5) dr.deltaApps.add(d);
   }
   dr.deltaApps.sort((x, y) -> Double.compare(y.mah, x.mah));
   return dr;

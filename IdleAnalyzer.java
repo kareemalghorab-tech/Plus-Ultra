@@ -48,28 +48,42 @@ class IdleAnalyzer {
  static DozeState parseDeviceIdle(String raw) {
   DozeState d = new DozeState();
   if (raw == null || raw.isEmpty()) return d;
+  HashSet<String> wlPkgs = new HashSet<>();
+  boolean inWhitelist = false;
   for (String line : raw.split("\\r?\\n")) {
    String t = line.trim();
+   if (t.isEmpty()) { inWhitelist = false; continue; }
+   if (inWhitelist) {
+    if (line.startsWith(" ") || line.startsWith("\t")) {
+     // Entries typically look like "com.example.app" or "com.example.app,10123"
+     String pkg = t.split("[,\\s:]", 2)[0].trim();
+     if (!pkg.isEmpty() && pkg.contains(".")) wlPkgs.add(pkg);
+     continue;
+    }
+    inWhitelist = false;
+   }
    if (t.startsWith("mState=")) { d.deepState = t.substring(7).trim(); d.parsed = true; }
    else if (t.startsWith("mLightState=")) { d.lightState = t.substring(12).trim(); d.parsed = true; }
    else if (t.startsWith("mDeepEnabled=")) { d.deepEnabled = t.endsWith("true"); d.parsed = true; }
    else if (t.startsWith("mLightEnabled=")) { d.lightEnabled = t.endsWith("true"); d.parsed = true; }
    else if (t.startsWith("inactive_to=")) {
     d.inactiveTimeoutMs = BatteryStatsParser.parseDurationMs(t.substring(12).replace("+", "").trim());
-   } else if (t.contains("Whitelist user apps:") || t.contains("Whitelist (except idle)")) {
-    d.whitelistCount++;
+   } else if (t.startsWith("Whitelist user apps:") || t.startsWith("Whitelist (except idle)") || t.startsWith("Whitelist system apps:")) {
+    inWhitelist = true;
+    d.parsed = true;
    }
   }
+  d.whitelistCount = wlPkgs.size();
   return d;
  }
 
  static IdleReport analyze(BatteryStatsParser.Report bs, int totalWakeups) {
-  if (bs == null || bs.realtimeMs <= 60000) {
+  if (bs == null || bs.realtimeMs <= 60000 || bs.uptimeMs < 0 || bs.uptimeMs > bs.realtimeMs) {
    return new IdleReport(0, 0, 0, -1, 0, 0, -1, -1, "unknown",
     Lang.pick("Not enough data to analyze CPU Deep Sleep.","لا تتوفر بيانات كافية لتحليل السكون العميق (CPU Deep Sleep)."));
   }
   long total = (long) bs.realtimeMs;
-  long awake = (long) Math.max(0, Math.min(bs.realtimeMs, bs.uptimeMs));
+  long awake = (long) bs.uptimeMs;
   long sleep = Math.max(0, total - awake);
   double deepPct = (sleep * 100.0) / total;
 

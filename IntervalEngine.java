@@ -126,7 +126,7 @@ class IntervalEngine {
                                         int startNet, int endNet) {
   long wallDt = endTs - startTs;
   if (wasCharging || isCharging) return invalid("charging", startTs, endTs);
-  if (startTs <= 0 || wallDt < MIN_INTERVAL_MS) return invalid("too_short", startTs, endTs);
+  if (startTs <= 0 || endTs <= 0 || wallDt < MIN_INTERVAL_MS) return invalid("too_short", startTs, endTs);
   if (wallDt > MAX_INTERVAL_MS) return invalid("gap_too_large", startTs, endTs);
   if (startElapsedMs > 0 && endElapsedMs > 0) {
    if (endElapsedMs < startElapsedMs) return invalid("reboot_detected", startTs, endTs);
@@ -134,6 +134,7 @@ class IntervalEngine {
    if (Math.abs(wallDt - elDt) > 10 * 60000L) return invalid("clock_jump", startTs, endTs);
   }
   if (startLevel < 0 || endLevel < 0) return invalid("level_missing", startTs, endTs);
+  if (startLevel > 100 || endLevel > 100) return invalid("level_out_of_range", startTs, endTs);
   if (endLevel > startLevel) return invalid("level_rose", startTs, endTs);
 
   // Detect hidden charging burst via charge counter increase (> 15 mAh)
@@ -239,14 +240,23 @@ class IntervalEngine {
   }
  }
 
+ static boolean isSnapshotStale(long snapshotTs, long nowMs, long maxAgeMs) {
+  return snapshotTs <= 0L || nowMs < snapshotTs || (nowMs - snapshotTs) > Math.max(0L, maxAgeMs);
+ }
+
  static Summary summarize(List<Model.Point> rows, long sinceTs) {
   double allW = 0, onW = 0, offW = 0, mixW = 0, wifiW = 0, cellW = 0, nightW = 0, mahSum = 0;
   int allM = 0, onM = 0, offM = 0, mixM = 0, wifiM = 0, cellM = 0, nightM = 0;
   int cnt = 0, nightCnt = 0, mahCnt = 0;
+  HashSet<String> seen = new HashSet<>();
   if (rows != null) {
    for (Model.Point p : rows) {
     if (p == null || !p.isValidSample()) continue;
     if (sinceTs > 0 && p.timestamp < sinceTs) continue;
+    if (p.timestamp > 0) {
+     String dk = p.timestamp + ":" + p.levelStart + ":" + p.levelEnd + ":" + Math.round(p.rate * 100.0);
+     if (!seen.add(dk)) continue;
+    }
     int m = Math.max(1, p.durationMin > 0 ? p.durationMin : 30);
     if(sinceTs>0){m=(int)Math.min(m,(p.timestamp-sinceTs)/60000L);if(m<=0)continue;}
     cnt++;
@@ -261,7 +271,8 @@ class IntervalEngine {
     }
     if (p.netType == 1) { wifiW += p.rate * m; wifiM += m; }
     else if (p.netType == 2) { cellW += p.rate * m; cellM += m; }
-    if (p.hour >= 0 && p.hour <= 6 && (p.screenOn == 0 || (p.screenOnFrac >= 0 && p.screenOnFrac <= 0.15))) {
+    boolean overnightScreenOff = p.screenOnFrac >= 0 ? p.screenOnFrac <= 0.15 : p.screenOn == 0;
+    if (p.hour >= 0 && p.hour <= 6 && overnightScreenOff) {
      nightW += p.rate * m; nightM += m; nightCnt++;
     }
     if (p.mahHr > 0) { mahSum += p.mahHr*m; mahCnt+=m; }

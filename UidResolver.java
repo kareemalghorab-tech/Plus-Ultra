@@ -42,6 +42,7 @@ class UidResolver {
  }
 
  private static final Pattern P_MULTI_USER_APP = Pattern.compile("^u(\\d+)a(\\d+)$");
+ private static final Pattern P_MULTI_USER_SYS = Pattern.compile("^u(\\d+)s(\\d+)$");
  private static final Pattern P_ISOLATED = Pattern.compile("^u(\\d+)i(\\d+)$");
  private static final Set<String> SYSTEM_UIDS = new HashSet<>(Arrays.asList(
   "0", "1000", "1001", "1002", "1010", "1013", "1019", "1021", "1027", "1036", "1041", "1046", "1047", "1068", "1073", "2000"
@@ -49,10 +50,13 @@ class UidResolver {
 
  static int parseUserId(String rawUid) {
   if (rawUid == null) return 0;
-  if(rawUid.matches("[0-9]+"))return safeInt(rawUid)/100000;
-  Matcher ma = P_MULTI_USER_APP.matcher(rawUid.trim());
+  String u = rawUid.trim();
+  if (u.matches("[0-9]+")) return safeInt(u) / 100000;
+  Matcher ma = P_MULTI_USER_APP.matcher(u);
   if (ma.matches()) return safeInt(ma.group(1));
-  Matcher mi = P_ISOLATED.matcher(rawUid.trim());
+  Matcher ms = P_MULTI_USER_SYS.matcher(u);
+  if (ms.matches()) return safeInt(ms.group(1));
+  Matcher mi = P_ISOLATED.matcher(u);
   if (mi.matches()) return safeInt(mi.group(1));
   return 0;
  }
@@ -62,11 +66,14 @@ class UidResolver {
   String u = rawUid.trim();
   if ("0".equals(u) || "root".equalsIgnoreCase(u)) return KIND_ROOT_KERNEL;
   if (P_ISOLATED.matcher(u).matches()) return KIND_ISOLATED;
+  if (P_MULTI_USER_SYS.matcher(u).matches()) return KIND_SYSTEM;
   if (SYSTEM_UIDS.contains(u)) return KIND_SYSTEM;
   if (P_MULTI_USER_APP.matcher(u).matches()) return KIND_APP;
   try {
-   int n = Integer.parseInt(u)%100000;
-   if(n>=99000)return KIND_ISOLATED;
+   int raw = Integer.parseInt(u);
+   if (raw < 0) return KIND_UNKNOWN;
+   int n = raw % 100000;
+   if (n >= 99000) return KIND_ISOLATED;
    if (n == 0) return KIND_ROOT_KERNEL;
    if (n < 10000) return KIND_SYSTEM;
    return KIND_APP;
