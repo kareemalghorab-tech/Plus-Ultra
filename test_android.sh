@@ -25,3 +25,4 @@ javac -source 8 -target 8 -Xlint:-options -encoding UTF-8 \
 java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase1AndroidTest
 java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase2AndroidTest
 java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase3DAndroidTest
+java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase3EAndroidTest

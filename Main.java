@@ -2342,6 +2342,15 @@ public class Main extends Activity {
       dec.pkg, dec.targetLevel, out.record.prevBucket, baselineRate, now, -1,
       AdaptiveAi.STATUS_ACTIVE, 0, dec.reason, dec.curMahHr, dec.curWlMinHr
      ));
+     String ek = FeedbackEngine.buildEventKey(dec.pkg, out.record.uid, now, FeedbackEngine.ACTION_APPLY, out.record.targetBucket);
+     store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+      ek, now, dec.pkg, out.record.uid, FeedbackEngine.ACTION_APPLY,
+      out.record.prevBucket, out.record.targetBucket, dec.reason, "medium",
+      dec.curMahHr > 0.5 ? String.format(Locale.US, Lang.pick("≥10%% drop vs %.1f mAh/h", "انخفاض ≥10%% عن %.1f mAh/س"), dec.curMahHr)
+       : Lang.pick("Comparable per-UID reduction", "انخفاض مقارن لكل UID"),
+      Lang.pick("Applied and verified fresh", "تم التطبيق والتحقق المباشر"),
+      FeedbackEngine.OUTCOME_PENDING, FeedbackEngine.RB_NONE, "", true
+     ));
      ok++;
      log.append("✓ ").append(dec.pkg).append(" (").append(out.record.prevBucket).append(" → ").append(out.record.targetBucket).append(")\n");
     } else {
@@ -2724,12 +2733,24 @@ public class Main extends Activity {
        .setPositiveButton(Lang.pick("Undo & exclude","تراجع واستثناء"), (d, i) -> {
         final Context appCtx = getApplicationContext();
         BG_EXECUTOR.execute(() -> {
+         AppControlEngine.OwnershipRecord ownPre = AppController.loadOwnership(appCtx, rec.pkg);
          if(!AppController.restoreApp(appCtx,rec.pkg,rec.prevBucket,rec.level)){runOnUiIfAlive(()->msg(Lang.pick("Couldn't confirm restoration (manual change, missing ownership, or UID changed); check App Info","تعذر تأكيد الاسترجاع (تعديل يدوي أو ملكية مفقودة أو تغيّر UID)؛ راجع معلومات التطبيق")));return;}
          AppController.setUserProtected(appCtx,rec.pkg,true);
          AppController.setL2Authorized(appCtx,rec.pkg,-1,false);
          store.upsertAiAction(new AdaptiveAi.ActionRecord(
           rec.pkg, rec.level, rec.prevBucket, rec.beforeRate, rec.appliedAt,
           rec.afterRate, AdaptiveAi.STATUS_USER_BLOCKED, 0, Lang.pick("Rolled back by user","تراجع بطلب المستخدم")
+         ));
+         long uNow = java.lang.System.currentTimeMillis();
+         int uUid = ownPre != null ? ownPre.uid : -1;
+         String uKey = FeedbackEngine.buildEventKey(rec.pkg, uUid, rec.appliedAt, FeedbackEngine.ACTION_UNDO, String.valueOf(uNow / 1000L));
+         store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+          uKey, uNow, rec.pkg, uUid, FeedbackEngine.ACTION_UNDO,
+          AppControlEngine.bucketForLevel(AppControlEngine.fromLegacyActionLevel(rec.level)),
+          rec.prevBucket, Lang.pick("User undo & exclude","تراجع واستثناء المستخدم"), "high",
+          Lang.pick("Restore original bucket","استرجاع الحالة الأصلية"),
+          Lang.pick("Restored and verified fresh","تم الاسترجاع والتحقق المباشر"),
+          FeedbackEngine.OUTCOME_ROLLED_BACK, FeedbackEngine.RB_DONE, "", true
          ));
          runOnUiIfAlive(()->{msg(Lang.pick("Restored and excluded","تم الاسترجاع والاستثناء"));draw();});
         });
@@ -3110,10 +3131,26 @@ public class Main extends Activity {
             }
             AppControlEngine.MutationOutcome out = AppController.applyControlled(appCtx, previewIn, freshBucket);
             if (out.ok && out.record != null) {
+             long aNow = java.lang.System.currentTimeMillis();
+             double hrs = (verifiedStats != null && verifiedStats.timeOnBatteryMs > 600_000) ? (verifiedStats.timeOnBatteryMs / 3_600_000.0) : -1;
+             BatteryStatsParser.AppDrain fAd = previewIn.appDrain;
+             double bMahHr = (fAd != null && hrs > 0 && BatteryStatsParser.isMetricUsable(fAd.energyState) && fAd.mah > 0) ? (fAd.mah / hrs) : -1;
+             double bWlHr = (fAd != null && hrs > 0 && BatteryStatsParser.isMetricUsable(fAd.wakelockState) && fAd.wakelockMs > 0) ? ((fAd.wakelockMs / 60_000.0) / hrs) : -1;
              store.upsertAiAction(new AdaptiveAi.ActionRecord(
               targetPkg, 1, out.record.prevBucket, Math.max(0, avg24),
-              java.lang.System.currentTimeMillis(), -1, AdaptiveAi.STATUS_ACTIVE, 0,
-              Lang.pick("Authorized L2 restriction from BatteryStats","تقييد L2 مصرح من BatteryStats")
+              aNow, -1, AdaptiveAi.STATUS_ACTIVE, 0,
+              Lang.pick("Authorized L2 restriction from BatteryStats","تقييد L2 مصرح من BatteryStats"),
+              bMahHr, bWlHr
+             ));
+             String ek = FeedbackEngine.buildEventKey(targetPkg, out.record.uid, aNow, FeedbackEngine.ACTION_APPLY, out.record.targetBucket);
+             store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+              ek, aNow, targetPkg, out.record.uid, FeedbackEngine.ACTION_APPLY,
+              out.record.prevBucket, out.record.targetBucket,
+              Lang.pick("Authorized L2 from BatteryStats","تقييد L2 مصرح من BatteryStats"), "medium",
+              bMahHr > 0.5 ? String.format(Locale.US, Lang.pick("≥10%% drop vs %.1f mAh/h", "انخفاض ≥10%% عن %.1f mAh/س"), bMahHr)
+               : Lang.pick("Comparable per-UID reduction", "انخفاض مقارن لكل UID"),
+              Lang.pick("Applied and verified fresh", "تم التطبيق والتحقق المباشر"),
+              FeedbackEngine.OUTCOME_PENDING, FeedbackEngine.RB_NONE, "", true
              ));
             }
             runOnUiIfAlive(() -> { msg(out.message); draw(); });
@@ -3407,6 +3444,97 @@ public class Main extends Activity {
    anTv.setPadding(0, dp(4), 0, 0);
    anCard.addView(anTv);
   }
+
+  // 1.9) Phase 3E AI Performance & Closed-Loop Feedback Dashboard (EN/AR RTL, existing dark navy theme)
+  DrainAnomalyEngine.Result dashAn = rows.isEmpty() ? null
+   : DrainAnomalyEngine.evaluate(rows.get(rows.size() - 1), rows.size() > 1 ? rows.subList(0, rows.size() - 1) : Collections.emptyList(), anomalyTracker, false);
+  Map<String, AdaptiveAi.ActionRecord> dashActions = store.loadAiActions();
+  List<FeedbackEngine.ActionEvent> dashHistory = store.loadRecentAutopilotEvents(10);
+  int dashProt = AppController.getUserAddedWhitelist(this).size() + AppPolicy.CORE_INTEGRITY.size();
+  int dashOwned = AppController.loadAllOwnership(this).size();
+  boolean dashStop = p.getBoolean("autopilot_stop", false);
+  boolean dashShz = ShizukuBridge.hasShizukuPermission(this);
+  LinearLayout fbCard = card(content, CARD_ALT, 14, 12, 10);
+  fbCard.addView(text(Lang.pick("AI Performance & Feedback Dashboard", "لوحة أداء الذكاء والتغذية الراجعة"), 14, TEAL, true, Gravity.START));
+  String fbSummary = FeedbackEngine.buildDashboardSummary(
+   rows.size(), mlSt, cm, dashAn, dashActions, dashHistory, dashProt, dashOwned, dashStop, dashShz
+  );
+  TextView fbTv = text(fbSummary, 11, WHITE, false, Gravity.START);
+  fbTv.setPadding(0, dp(5), 0, dp(8));
+  fbCard.addView(fbTv);
+  AdaptiveAi.ActionRecord firstActive = null;
+  for (AdaptiveAi.ActionRecord ar : dashActions.values()) {
+   if (ar != null && AdaptiveAi.STATUS_ACTIVE.equals(ar.status)) { firstActive = ar; break; }
+  }
+  if (firstActive != null) {
+   final AdaptiveAi.ActionRecord undoRec = firstActive;
+   button(fbCard, Lang.pick("Undo active: ", "تراجع عن النشط: ") + undoRec.pkg, WHITE, CARD_BG, BORDER, () -> {
+    new AlertDialog.Builder(this)
+     .setTitle(Lang.pick("Undo ", "تراجع عن ") + undoRec.pkg)
+     .setMessage(Lang.pick("Restore original bucket (" + undoRec.prevBucket + ") using a fresh UID-verified check? Manual changes are never overwritten.",
+                           "استرجاع الحالة الأصلية (" + undoRec.prevBucket + ") بعد تحقق مباشر من UID؟ لا تُستبدل التغييرات اليدوية."))
+     .setNegativeButton(Lang.pick("Cancel", "إلغاء"), null)
+     .setPositiveButton(Lang.pick("Undo", "تراجع"), (d, w) -> {
+      final Context appCtx = getApplicationContext();
+      BG_EXECUTOR.execute(() -> {
+       AppControlEngine.OwnershipRecord ownPre = AppController.loadOwnership(appCtx, undoRec.pkg);
+       boolean ok = AppController.restoreApp(appCtx, undoRec.pkg, undoRec.prevBucket, undoRec.level);
+       if (!ok) {
+        runOnUiIfAlive(() -> msg(Lang.pick("Undo skipped (manual change, missing ownership, or UID mismatch); check App Info",
+                                           "تم تخطي التراجع (تعديل يدوي أو ملكية مفقودة أو تغيّر UID)؛ راجع معلومات التطبيق")));
+        return;
+       }
+       AppController.setL2Authorized(appCtx, undoRec.pkg, -1, false);
+       store.upsertAiAction(new AdaptiveAi.ActionRecord(
+        undoRec.pkg, undoRec.level, undoRec.prevBucket, undoRec.beforeRate, undoRec.appliedAt,
+        undoRec.afterRate, AdaptiveAi.STATUS_USER_BLOCKED, 0, Lang.pick("Undone from AI dashboard", "تراجع من لوحة الذكاء")
+       ));
+       long uNow = java.lang.System.currentTimeMillis();
+       int uUid = ownPre != null ? ownPre.uid : -1;
+       String ek = FeedbackEngine.buildEventKey(undoRec.pkg, uUid, undoRec.appliedAt, FeedbackEngine.ACTION_UNDO, "dash:" + (uNow / 1000L));
+       store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+        ek, uNow, undoRec.pkg, uUid, FeedbackEngine.ACTION_UNDO,
+        AppControlEngine.bucketForLevel(AppControlEngine.fromLegacyActionLevel(undoRec.level)),
+        undoRec.prevBucket, Lang.pick("User undo from dashboard", "تراجع يدوي من اللوحة"), "high",
+        Lang.pick("Restore original bucket", "استرجاع الحالة الأصلية"),
+        Lang.pick("Restored and verified fresh", "تم الاسترجاع والتحقق المباشر"),
+        FeedbackEngine.OUTCOME_ROLLED_BACK, FeedbackEngine.RB_DONE, "", true
+       ));
+       runOnUiIfAlive(() -> { msg(Lang.pick("Restored cleanly ✓", "تم الاسترجاع بنجاح ✓")); draw(); });
+      });
+     }).show();
+   });
+  }
+  button(fbCard, Lang.pick("Reset AI learning & history", "إعادة ضبط تعلّم الذكاء والسجل"), WHITE, CARD_BG, BORDER, () -> {
+   new AlertDialog.Builder(this)
+    .setTitle(Lang.pick("Reset AI learning?", "إعادة ضبط تعلّم الذكاء؟"))
+    .setMessage(Lang.pick(
+     "Clears the learned forecast model, forecast error tracking, anomaly cooldowns, and closed-loop action log.\n\nPreserves all battery samples, charging sessions, user whitelist/policies, and active owned app records.",
+     "يمسح نموذج التوقع المتعلّم، وسجل أخطاء التوقعات، وتهدئة الشذوذ، وسجل الحلقة المغلقة.\n\nيحتفظ بجميع عينات البطارية، وجلسات الشحن، وسياسات/استثناءات المستخدم، وسجلات ملكية التطبيقات النشطة."
+    ))
+    .setNegativeButton(Lang.pick("Cancel", "إلغاء"), null)
+    .setPositiveButton(Lang.pick("Reset learning", "إعادة الضبط"), (d, w) -> {
+     p.edit().remove("local_ml_state").remove("forecast_for_start").remove("forecast_pred_rate")
+      .remove("forecast_pred_sigma").remove("evaluated_forecast").apply();
+     synchronized (Main.class) { cachedMlState = null; cachedMlRev = -1L; }
+     anomalyTracker.clear();
+     Saver.resetEvidence();
+     final Context appCtx = getApplicationContext();
+     BG_EXECUTOR.execute(() -> {
+      store.clearAutopilotEvents();
+      long rNow = java.lang.System.currentTimeMillis();
+      store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+       FeedbackEngine.buildEventKey("system", 0, rNow, FeedbackEngine.ACTION_RESET_LEARNING, ""),
+       rNow, "", 0, FeedbackEngine.ACTION_RESET_LEARNING, "learned", "reset",
+       Lang.pick("User reset AI learning", "إعادة ضبط تعلّم الذكاء بواسطة المستخدم"), "high",
+       Lang.pick("Fresh baseline on next scan", "خط أساس جديد في الفحص القادم"),
+       Lang.pick("Learning state cleared; raw data preserved", "تم مسح حالة التعلّم مع حفظ البيانات الخام"),
+       FeedbackEngine.OUTCOME_UNKNOWN, FeedbackEngine.RB_NONE, "user_reset", false
+      ));
+      runOnUiIfAlive(() -> { msg(Lang.pick("AI learning reset ✓", "تمت إعادة ضبط تعلّم الذكاء ✓")); draw(); });
+     });
+    }).show();
+  });
 
   String lastSleepRep = SleepSnapshot.lastMorningReport(this);
   if (lastSleepRep != null && !lastSleepRep.isEmpty()) {

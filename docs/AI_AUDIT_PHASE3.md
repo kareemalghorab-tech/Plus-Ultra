@@ -118,13 +118,21 @@
 - **Normalized `AppDrain` & UID-bound evidence:** Added `normalizeAppUid()` (including multi-user `u10a200`), `appDrainMatchesPackageAndUid()`, and strict positive UID binding on L2/L3 auth. Repeat background-drain epochs (`bg_epochs_uid:<pkg>`) are bound to UID and cleared on identity change via `reconcileAuthForUid()` / `AppController.getAppAuth()`.
 - **Live reacquisition at apply time:** Added monotonic `evidenceGeneration()` on `EvidenceValidator.Tracker` / `Saver`. `AppController.recheckGate()` reacquires live UID, charging/boundary, verified delta, epoch, generation, auth, policies, whitelist, and runtime protections right before mutation — never reusing stale dialog `in.stats`, `in.appDrain`, or `in.chargingBoundary`.
 
+### Phase 3E — Closed-Loop Feedback, Idempotent SQLite History & Bilingual AI Dashboard (`3.3-beta`, build `17`)
+
+- **[`FeedbackEngine.java`](../FeedbackEngine.java):** Pure-Java closed-loop evaluator (`evaluateComparable()`) enforcing verified, non-stale, non-truncated, same-epoch, post-action, comparable-duration (`<= 4x` ratio) **per-UID** pre/post windows, exact `AppDrain` normalized UID/package matching, `attributionScore >= 0.60`, and persisted-vs-live UID identity verification. Never falls back to unrelated device-level averages (`ML-02` closed-loop fix). Missing/stale/incompatible/charging/mismatched data returns `OUTCOME_UNKNOWN` (or `OUTCOME_IDENTITY_MISMATCH`) with `shouldRollback = false` — never declaring false success or triggering unverified rollback. Distinguishes observational correlation from causal proof.
+- **Durable idempotent SQLite `autopilot_actions` ([`Store.java`](../Store.java), `DB_VERSION = 9`):** Non-destructive `ALTER TABLE` migration preserving all v8 records, adding `event_key` (unique index `idx_ap_event_key`, `CONFLICT_IGNORE` insert), `pkg`, `uid`, `confidence`, `expected_outcome`, `observed_outcome`, `outcome_status`, `rollback_status`, and `uncertainty_code`, bounded to `MAX_AUTOPILOT_HISTORY = 200`.
+- **Safe rollback & manual-override handling ([`Saver.java`](../Saver.java), [`Main.java`](../Main.java)):** `Saver.evaluateAiRollbacks()` logs every keep/rollback/unknown/manual-conflict/identity-mismatch event idempotently and executes rollback strictly through `AppController.restoreApp()` (preserving Phase 3D.1 UID checks, fresh bucket reads, pre-write ownership, and manual-override refusal).
+- **Bilingual EN/AR AI Performance Dashboard ([`Main.java`](../Main.java)):** Added compact card in `drawAnalytics()` reusing the existing dark navy theme and displaying learning progress, data coverage & confidence, prediction accuracy, anomaly status, closed-loop counts, recent durable history, uncertainty codes, protected/owned counts, correlation caveat, **Undo**, and **Reset AI learning & history** (preserving raw `samples`, `charges`, user whitelist/policies, and active owned app records). Zero new polling or wakeups.
+- **Version:** `3.3-beta` (`versionCode = 17`) in [`AndroidManifest.xml`](../AndroidManifest.xml) and [`AppVersion.java`](../AppVersion.java); package `eg.kareem.pulse.save` preserved.
+
 > **Note for Phase 3D (Wakelock-only Attribution = `0.35`):** Single-package apps with valid background wakelock evidence but missing per-UID mAh (`UNKNOWN`) intentionally retain `attributionScore = 0.35` (recommendation-grade). `EvidenceValidator.MIN_AUTO_ATTRIBUTION` (`0.60`) remains unchanged; wakelock-only apps stay strictly at L1 recommend.
 
 ---
 
 ## 3. Staged Roadmap & Remaining Work
 
-- **3E (next after 3D review):** Closed-loop `autopilot_actions` SQLite persistence, matched-window evaluation (`ML-02`), bilingual AI dashboard, undo & learning reset controls.
+- **3A–3E complete in source (pending review of PR #7 for 3E and physical-device validation on SM-S741B, Android 17 / API 37).**
 
 ---
 

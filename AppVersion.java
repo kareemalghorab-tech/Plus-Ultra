@@ -11,23 +11,23 @@ import android.os.Build;
  */
 class AppVersion {
  static String name(Context c) {
-  if (c == null) return "3.2";
+  if (c == null) return "3.3-beta";
   try {
    PackageInfo pi = getInfo(c);
-   return pi != null && pi.versionName != null ? pi.versionName : "3.2";
+   return pi != null && pi.versionName != null ? pi.versionName : "3.3-beta";
   } catch (Exception ignored) {
-   return "3.2";
+   return "3.3-beta";
   }
  }
 
  static long code(Context c) {
-  if (c == null) return 16L;
+  if (c == null) return 17L;
   try {
    PackageInfo pi = getInfo(c);
-   if (pi == null) return 16L;
+   if (pi == null) return 17L;
    return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
   } catch (Exception ignored) {
-   return 16L;
+   return 17L;
   }
  }
 
