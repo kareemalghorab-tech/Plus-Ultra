@@ -55,6 +55,8 @@ public class Phase3CTest {
   testSparseAndMissingData();
   testGradualDriftAdaptation();
   testCooldownSuppressionForRepeatedIncidents();
+  testSignalIsolationAndRangeValidation();
+  testMissingSignalNeverClaimsExactOrHigh();
   testIntegrationsAndEstimatedBandLabels();
   testBilingualOutputs();
   System.out.println("Phase3CTest OK (" + passed + " checks)");
@@ -227,15 +229,132 @@ public class Phase3CTest {
   DrainAnomalyEngine.Result r1 = DrainAnomalyEngine.evaluate(sp1, hist, tracker, true);
   ok(r1.isFlagged() && !r1.cooldownSuppressed && r1.shouldNotify(), "first incident alerts");
 
+  // UI render immediately after sample() (recordIncident=false, same timestamp) MUST NOT self-suppress!
+  DrainAnomalyEngine.Result r1Ui = DrainAnomalyEngine.evaluate(sp1, hist, tracker, false);
+  ok(r1Ui.isFlagged() && !r1Ui.cooldownSuppressed && r1Ui.shouldNotify(),
+   "first incident UI re-render not suppressed as its own repeat");
+  ok(r1Ui.nextAlertEligibleTs == t1 + DrainAnomalyEngine.COOLDOWN_MS,
+   "UI re-render preserves nextAlertEligibleTs");
+
+  // Duplicate recordIncident=true for same timestamp is idempotent
+  DrainAnomalyEngine.Result r1Dup = DrainAnomalyEngine.evaluate(sp1, hist, tracker, true);
+  ok(r1Dup.isFlagged() && !r1Dup.cooldownSuppressed && r1Dup.shouldNotify(),
+   "idempotent re-evaluation of same timestamp stays unsuppressed");
+
   // Repeat 2h later (< 6h cooldown) -> still flagged raw, alert suppressed!
   Model.Point sp2 = pt(t1 + 2L * 3_600_000L, 3, 0, 0.0, 0, 1, -60, -1, 60, 76, 72, 3.9);
   DrainAnomalyEngine.Result r2 = DrainAnomalyEngine.evaluate(sp2, hist, tracker, true);
   ok(r2.isFlagged() && r2.cooldownSuppressed && !r2.shouldNotify(), "repeated incident within 6h suppressed by cooldown");
+  DrainAnomalyEngine.Result r2Ui = DrainAnomalyEngine.evaluate(sp2, hist, tracker, false);
+  ok(r2Ui.isFlagged() && r2Ui.cooldownSuppressed && !r2Ui.shouldNotify(), "UI render of repeat incident stays suppressed");
 
-  // After 7h (> 6h cooldown) -> eligible again
+  // After 7h (> 6h cooldown) -> eligible again (and UI re-render not self-suppressed)
   Model.Point sp3 = pt(t1 + 7L * 3_600_000L, 3, 0, 0.0, 0, 1, -60, -1, 60, 72, 68, 3.9);
   DrainAnomalyEngine.Result r3 = DrainAnomalyEngine.evaluate(sp3, hist, tracker, true);
   ok(r3.isFlagged() && !r3.cooldownSuppressed && r3.shouldNotify(), "incident after 6h cooldown eligible again");
+  DrainAnomalyEngine.Result r3Ui = DrainAnomalyEngine.evaluate(sp3, hist, tracker, false);
+  ok(r3Ui.isFlagged() && !r3Ui.cooldownSuppressed && r3Ui.shouldNotify(), "UI render of post-cooldown incident not self-suppressed");
+ }
+
+ private static void testSignalIsolationAndRangeValidation() {
+  long ts = 1_735_000_000_000L;
+  // Exact 4 reviewer reproductions (netType, wifiRssi, cellLevel)
+  ok("normal".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 1, -55, 0, 60, 80, 79, 0.6))),
+   "(1,-55,0) wifi ignores cellLevel=0 -> normal");
+  ok("poor".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 1, -92, 4, 60, 80, 79, 0.6))),
+   "(1,-92,4) wifi ignores cellLevel=4 -> poor");
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 2, -55, -1, 60, 80, 79, 0.6))),
+   "(2,-55,-1) cell ignores wifiRssi=-55 -> unknown");
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 0, -55, 4, 60, 80, 79, 0.6))),
+   "(0,-55,4) offline ignores both radios -> unknown");
+
+  // BatteryInfo sentinels and out-of-range values
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 1, Integer.MIN_VALUE, 3, 60, 80, 79, 0.6))),
+   "wifi with MIN_VALUE RSSI -> unknown");
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 1, 0, 2, 60, 80, 79, 0.6))),
+   "wifi with 0 dBm RSSI -> unknown");
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 1, -120, 2, 60, 80, 79, 0.6))),
+   "wifi with -120 dBm RSSI -> unknown");
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 1, -125, 2, 60, 80, 79, 0.6))),
+   "wifi with -125 dBm RSSI -> unknown");
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 2, -60, 5, 60, 80, 79, 0.6))),
+   "cell with level 5 -> unknown");
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 2, -60, -2, 60, 80, 79, 0.6))),
+   "cell with level -2 -> unknown");
+  ok("unknown".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, -1, -55, 4, 60, 80, 79, 0.6))),
+   "unknown netType ignores both radios -> unknown");
+
+  // Valid boundary checks
+  ok("poor".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 1, -82, 4, 60, 80, 79, 0.6))),
+   "wifi -82 dBm boundary -> poor");
+  ok("normal".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 1, -81, 0, 60, 80, 79, 0.6))),
+   "wifi -81 dBm boundary -> normal");
+  ok("poor".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 2, -95, 0, 60, 80, 79, 0.6))),
+   "cell level 0 -> poor");
+  ok("poor".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 2, -95, 1, 60, 80, 79, 0.6))),
+   "cell level 1 -> poor");
+  ok("normal".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 2, -95, 2, 60, 80, 79, 0.6))),
+   "cell level 2 -> normal");
+  ok("normal".equals(DrainAnomalyEngine.classifySignal(pt(ts, 3, 0, 0.0, 0, 2, -95, 4, 60, 80, 79, 0.6))),
+   "cell level 4 -> normal");
+
+  // Real stratum selection with cross-radio stale/garbage fields
+  List<Model.Point> wifiStrongHist = new ArrayList<>();
+  for (int i = 0; i < 12; i++) {
+   wifiStrongHist.add(pt(ts + i * 2L * 3_600_000L, 3, 0, 0.0, 0, 1, -55, 0, 60, 80, 79, 0.6));
+  }
+  Model.Point wifiStrongTarget = pt(ts + 30L * 3_600_000L, 3, 0, 0.0, 0, 1, -58, 0, 60, 80, 79, 0.6);
+  DrainAnomalyEngine.Result rStrong = DrainAnomalyEngine.evaluate(wifiStrongTarget, wifiStrongHist);
+  ok(DrainAnomalyEngine.FALLBACK_EXACT.equals(rStrong.fallbackLevel) && "overnight/wifi/normal".equals(rStrong.stratumUsed),
+   "real stratum selects overnight/wifi/normal despite cellLevel=0 (got " + rStrong.stratumUsed + ")");
+
+  List<Model.Point> wifiPoorHist = new ArrayList<>();
+  for (int i = 0; i < 12; i++) {
+   wifiPoorHist.add(pt(ts + i * 2L * 3_600_000L, 3, 0, 0.0, 0, 1, -90, 4, 60, 80, 79, 1.5));
+  }
+  Model.Point wifiPoorTarget = pt(ts + 30L * 3_600_000L, 3, 0, 0.0, 0, 1, -92, 4, 60, 80, 79, 1.5);
+  DrainAnomalyEngine.Result rPoor = DrainAnomalyEngine.evaluate(wifiPoorTarget, wifiPoorHist);
+  ok(DrainAnomalyEngine.FALLBACK_EXACT.equals(rPoor.fallbackLevel) && "overnight/wifi/poor".equals(rPoor.stratumUsed),
+   "real stratum selects overnight/wifi/poor despite cellLevel=4 (got " + rPoor.stratumUsed + ")");
+ }
+
+ private static void testMissingSignalNeverClaimsExactOrHigh() {
+  long base = 1_735_000_000_000L;
+  // 12 Wi-Fi rows with missing RSSI + target with missing RSSI must NOT match unknown-to-unknown as exact/high!
+  List<Model.Point> wifiNoSig = new ArrayList<>();
+  for (int i = 0; i < 12; i++) {
+   wifiNoSig.add(pt(base + i * 2L * 3_600_000L, 3, 0, 0.0, 0, 1, Integer.MIN_VALUE, 4, 60, 80, 79, 0.6));
+  }
+  Model.Point targetNoSig = pt(base + 30L * 3_600_000L, 3, 0, 0.0, 0, 1, Integer.MIN_VALUE, 4, 60, 80, 76, 3.8);
+  DrainAnomalyEngine.Result rWifi = DrainAnomalyEngine.evaluate(targetNoSig, wifiNoSig);
+  ok(DrainAnomalyEngine.FALLBACK_RELAXED_SIGNAL.equals(rWifi.fallbackLevel) && "overnight/wifi".equals(rWifi.stratumUsed),
+   "missing Wi-Fi signal falls back to relaxed_signal (got " + rWifi.fallbackLevel + " " + rWifi.stratumUsed + ")");
+  ok(!"high".equals(rWifi.confidence), "missing Wi-Fi signal never rated high confidence");
+  ok(!DrainAnomalyEngine.STATUS_ABNORMAL.equals(rWifi.status), "missing Wi-Fi signal spike downgraded to watch");
+  ok(rWifi.uncertaintyNote.contains("signal missing") || rWifi.uncertaintyNote.contains("الإشارة غير متوفرة"),
+   "missing Wi-Fi signal disclosed in uncertaintyNote");
+
+  // 12 cellular rows with missing cellLevel + stale wifiRssi=-55
+  List<Model.Point> cellNoSig = new ArrayList<>();
+  for (int i = 0; i < 12; i++) {
+   cellNoSig.add(pt(base + i * 2L * 3_600_000L, 3, 0, 0.0, 0, 2, -55, -1, 60, 80, 79, 1.0));
+  }
+  Model.Point cellTargetNoSig = pt(base + 30L * 3_600_000L, 3, 0, 0.0, 0, 2, -55, -1, 60, 80, 76, 4.0);
+  DrainAnomalyEngine.Result rCell = DrainAnomalyEngine.evaluate(cellTargetNoSig, cellNoSig);
+  ok(DrainAnomalyEngine.FALLBACK_RELAXED_SIGNAL.equals(rCell.fallbackLevel) && !"high".equals(rCell.confidence),
+   "missing cellular signal never claims exact or high confidence");
+  ok(rCell.uncertaintyNote.contains("signal missing") || rCell.uncertaintyNote.contains("الإشارة غير متوفرة"),
+   "missing cellular signal disclosed in uncertaintyNote");
+
+  // 12 unknown-network rows with bogus radio fields must NOT match unknown-to-unknown as exact or relaxed_signal
+  List<Model.Point> unkNet = new ArrayList<>();
+  for (int i = 0; i < 12; i++) {
+   unkNet.add(pt(base + i * 2L * 3_600_000L, 3, 0, 0.0, 0, -1, -55, 4, 60, 80, 79, 0.8));
+  }
+  Model.Point unkTarget = pt(base + 30L * 3_600_000L, 3, 0, 0.0, 0, -1, -55, 4, 60, 80, 79, 0.8);
+  DrainAnomalyEngine.Result rUnk = DrainAnomalyEngine.evaluate(unkTarget, unkNet);
+  ok(DrainAnomalyEngine.FALLBACK_RELAXED_NETWORK.equals(rUnk.fallbackLevel) && "low".equals(rUnk.confidence),
+   "unknown network falls back to relaxed_network/low (got " + rUnk.fallbackLevel + "/" + rUnk.confidence + ")");
  }
 
  private static void testIntegrationsAndEstimatedBandLabels() {

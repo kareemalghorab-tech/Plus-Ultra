@@ -93,8 +93,15 @@ final class DrainAnomalyEngine {
   synchronized boolean allowAlert(String stratumKey, long nowMs) {
    if (stratumKey == null || stratumKey.isEmpty() || nowMs <= 0L) return true;
    Long prev = lastAlertByStratum.get(stratumKey);
-   if (prev != null && nowMs >= prev && (nowMs - prev) < COOLDOWN_MS) return false;
-   return true;
+   if (prev == null) return true;
+   if (nowMs == prev) return true; // same incident re-evaluated (e.g. UI render right after sample())
+   return nowMs < prev || (nowMs - prev) >= COOLDOWN_MS;
+  }
+
+  synchronized long lastAlertTs(String stratumKey) {
+   if (stratumKey == null || stratumKey.isEmpty()) return 0L;
+   Long prev = lastAlertByStratum.get(stratumKey);
+   return prev == null ? 0L : prev;
   }
 
   synchronized long nextEligibleTs(String stratumKey) {
@@ -138,13 +145,18 @@ final class DrainAnomalyEngine {
 
  static String classifySignal(Model.Point p) {
   if (p == null) return "unknown";
-  if (p.netType == 2 || p.cellLevel >= 0) {
-   if (p.cellLevel >= 0 && p.cellLevel <= 1) return "poor";
-   if (p.cellLevel >= 2) return "normal";
+  // Match BatteryInfo sentinels/ranges strictly on the active network transport only.
+  if (p.netType == 1) {
+   if (p.wifiRssi > -120 && p.wifiRssi < 0) {
+    return p.wifiRssi <= -82 ? "poor" : "normal";
+   }
+   return "unknown";
   }
-  if (p.netType == 1 || (p.wifiRssi > -120 && p.wifiRssi < 0)) {
-   if (p.wifiRssi > -120 && p.wifiRssi <= -82) return "poor";
-   if (p.wifiRssi > -82 && p.wifiRssi < 0) return "normal";
+  if (p.netType == 2) {
+   if (p.cellLevel >= 0 && p.cellLevel <= 4) {
+    return p.cellLevel <= 1 ? "poor" : "normal";
+   }
+   return "unknown";
   }
   return "unknown";
  }
@@ -171,7 +183,11 @@ final class DrainAnomalyEngine {
   String regime = classifyRegime(target);
   String net = classifyNetwork(target);
   String sig = classifySignal(target);
-  String exactKey = regime + "/" + net + "/" + sig;
+  boolean targetNetMeasured = !"unknown".equals(net);
+  boolean targetSigMeasured = !"unknown".equals(sig);
+  boolean signalApplicable = "wifi".equals(net) || "cell".equals(net);
+  boolean missingSignal = signalApplicable && !targetSigMeasured;
+  String exactKey = regime + "/" + net + "/" + (signalApplicable ? sig : "na");
 
   if (target.durationMin < MIN_EXPOSURE_MIN) {
    return new Result(STATUS_INSUFFICIENT, "short_exposure", exactKey, FALLBACK_NONE, "insufficient",
@@ -199,9 +215,10 @@ final class DrainAnomalyEngine {
    String hn = classifyNetwork(h);
    String hs = classifySignal(h);
    if (!REGIME_MIXED.equals(regime)) relaxNetVals.add(h.rate);
-   if (net.equals(hn)) {
+   if (targetNetMeasured && net.equals(hn)) {
     relaxSigVals.add(h.rate);
-    if (sig.equals(hs)) exactVals.add(h.rate);
+    // Never treat unknown-to-unknown signal on wifi/cell as an exact signal-matched baseline.
+    if ((!signalApplicable || targetSigMeasured) && sig.equals(hs)) exactVals.add(h.rate);
    }
   }
 
@@ -252,11 +269,16 @@ final class DrainAnomalyEngine {
   ArrayList<String> notes = new ArrayList<>();
   boolean highUncertainty = false;
   if (FALLBACK_RELAXED_SIGNAL.equals(fallbackLevel)) {
-   notes.add(Lang.pick("signal unmatched", "الإشارة غير مطابقة"));
-   if ("poor".equals(sig)) highUncertainty = true;
+   if (missingSignal) {
+    notes.add(Lang.pick("signal missing (unmatched)", "الإشارة غير متوفرة (غير مطابقة)"));
+    highUncertainty = true;
+   } else {
+    notes.add(Lang.pick("signal unmatched", "الإشارة غير مطابقة"));
+    if ("poor".equals(sig)) highUncertainty = true;
+   }
   } else if (FALLBACK_RELAXED_NETWORK.equals(fallbackLevel)) {
    notes.add(Lang.pick("network/signal unmatched", "الشبكة/الإشارة غير مطابقة"));
-   if ("cell".equals(net) || "poor".equals(sig)) highUncertainty = true;
+   if ("cell".equals(net) || "poor".equals(sig) || missingSignal) highUncertainty = true;
   }
   if (pool.size() < 10) {
    notes.add(Lang.pick("sparse baseline (" + pool.size() + ")", "خط أساس محدود (" + pool.size() + ")"));
@@ -285,16 +307,21 @@ final class DrainAnomalyEngine {
   }
 
   String conf;
-  if (FALLBACK_EXACT.equals(fallbackLevel) && pool.size() >= HIGH_CONF_SAMPLES && quantMargin <= 1.2) conf = "high";
+  if (FALLBACK_EXACT.equals(fallbackLevel) && (!signalApplicable || targetSigMeasured)
+      && pool.size() >= HIGH_CONF_SAMPLES && quantMargin <= 1.2) conf = "high";
   else if (!FALLBACK_RELAXED_NETWORK.equals(fallbackLevel) && pool.size() >= 8) conf = "medium";
   else conf = "low";
 
   boolean suppressed = false;
   long nextEligible = 0L;
   if (STATUS_ABNORMAL.equals(status) && tracker != null) {
+   long prevTs = tracker.lastAlertTs(stratumUsed);
    if (!tracker.allowAlert(stratumUsed, target.timestamp)) {
     suppressed = true;
     nextEligible = tracker.nextEligibleTs(stratumUsed);
+   } else if (prevTs == target.timestamp) {
+    // Re-evaluating the same recorded incident (e.g. UI render after sample()): not self-suppressed.
+    nextEligible = prevTs + COOLDOWN_MS;
    } else if (recordIncident) {
     tracker.recordAlert(stratumUsed, target.timestamp);
     nextEligible = target.timestamp + COOLDOWN_MS;

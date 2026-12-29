@@ -94,6 +94,13 @@
 - **Estimated horizon bands ([`ForecastEngine.java`](ForecastEngine.java), [`BatteryBudget.java`](BatteryBudget.java)):** Labeled projected `+1h / +3h / +6h` and `BatteryBudget` bands explicitly as estimates where no horizon-specific calibration exists.
 - **Tests ([`Phase3CTest.java`](Phase3CTest.java)):** Added deterministic EN/AR coverage of spikes, drift, leakage, duplicates, overlaps, foreground use, poor signal, quantization, charging/mixed exclusions, sparse data, cooldown, integrations, and estimated-band labels.
 
+### Phase 3C.1 — Signal Isolation, Missing-Signal Honesty & Cooldown Fix (`feat/phase3c-drain-anomalies`, PR #5)
+
+- **Active-radio signal classification ([`DrainAnomalyEngine.java`](DrainAnomalyEngine.java)):** Updated `classifySignal()` to inspect only the active transport with strict [`BatteryInfo`](BatteryInfo.java) range validation (`netType == 1` → `wifiRssi` in `(-120, 0)`, `netType == 2` → `cellLevel` in `[0, 4]`, offline/unknown → `"unknown"`), preventing cross-radio reads.
+- **No misleading exact/high matches on missing signal ([`DrainAnomalyEngine.java`](DrainAnomalyEngine.java)):** Prevented `unknown`-to-`unknown` matching from claiming `FALLBACK_EXACT` or `"high"` confidence on Wi-Fi/cellular (falls back to `relaxed_signal`, discloses missing signal in EN/AR, downgrades spikes to `watch`); prevented `unknown` network from matching `exact`/`relaxed_signal`; labeled offline signal as `na`.
+- **First-incident UI self-suppression fix ([`DrainAnomalyEngine.java`](DrainAnomalyEngine.java)):** Allowed `IncidentTracker.allowAlert()` when re-evaluating the exact same recorded incident timestamp (e.g., `drawAnalytics()` right after `Main.sample()`) while keeping subsequent distinct incidents within 6 h suppressed.
+- **Tests ([`Phase3CTest.java`](Phase3CTest.java)):** Added 31 regression checks (64 total) covering all 4 reproduced tuples, sentinels/bounds, cross-radio garbage stratum selection, missing-signal fallback/confidence, and UI re-render vs repeat cooldown.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.
