@@ -7,7 +7,7 @@ import java.util.*;
 
 class Store extends SQLiteOpenHelper {
  static final String DB_NAME = "pulsek.db";
- static final int DB_VERSION = 8;
+ static final int DB_VERSION = 9;
  static final String TABLE = "samples";
  static final String CHARGES_TABLE = "charges";
  static final String AI_TABLE = "ai_actions";
@@ -17,6 +17,7 @@ class Store extends SQLiteOpenHelper {
  static final int MAX_ROWS = 2000;
  static final int MAX_CHARGES = 200;
  static final int MAX_GPT_HISTORY = 200;
+ static final int MAX_AUTOPILOT_HISTORY = 200;
 
  private static Store instance;
  private final java.util.concurrent.atomic.AtomicLong sampleRevision = new java.util.concurrent.atomic.AtomicLong(1L);
@@ -79,9 +80,45 @@ class Store extends SQLiteOpenHelper {
    + "reason TEXT,"
    + "orig_val TEXT,"
    + "new_val TEXT,"
-   + "verified INTEGER NOT NULL DEFAULT 0"
+   + "verified INTEGER NOT NULL DEFAULT 0,"
+   + "event_key TEXT,"
+   + "pkg TEXT,"
+   + "uid INTEGER NOT NULL DEFAULT -1,"
+   + "confidence TEXT,"
+   + "expected_outcome TEXT,"
+   + "observed_outcome TEXT,"
+   + "outcome_status TEXT NOT NULL DEFAULT 'unknown',"
+   + "rollback_status TEXT NOT NULL DEFAULT 'none',"
+   + "uncertainty_code TEXT"
    + ")"
   );
+  ensureAutopilotIndex(db);
+ }
+
+ private void ensureAutopilotIndex(SQLiteDatabase db) {
+  try {
+   db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_ap_event_key ON " + AUTOPILOT_TABLE + "(event_key)");
+   db.execSQL("CREATE INDEX IF NOT EXISTS idx_ap_ts ON " + AUTOPILOT_TABLE + "(ts)");
+  } catch (Exception ignored) {}
+ }
+
+ private void upgradeAutopilotV9(SQLiteDatabase db) {
+  createAutopilotTable(db);
+  String[] cols = {
+   "event_key TEXT",
+   "pkg TEXT",
+   "uid INTEGER NOT NULL DEFAULT -1",
+   "confidence TEXT",
+   "expected_outcome TEXT",
+   "observed_outcome TEXT",
+   "outcome_status TEXT NOT NULL DEFAULT 'unknown'",
+   "rollback_status TEXT NOT NULL DEFAULT 'none'",
+   "uncertainty_code TEXT"
+  };
+  for (String col : cols) {
+   try { db.execSQL("ALTER TABLE " + AUTOPILOT_TABLE + " ADD COLUMN " + col); } catch (Exception ignored) {}
+  }
+  ensureAutopilotIndex(db);
  }
 
  private void createOwnershipTable(SQLiteDatabase db) {
@@ -193,6 +230,9 @@ class Store extends SQLiteOpenHelper {
   }
   if (oldVersion < 8) {
    dedupAndIndexCharges(db);
+  }
+  if (oldVersion < 9) {
+   upgradeAutopilotV9(db);
   }
  }
 
@@ -557,6 +597,84 @@ class Store extends SQLiteOpenHelper {
 
  synchronized void clearAiActions() {
   getWritableDatabase().delete(AI_TABLE, null, null);
+ }
+
+ synchronized boolean hasAutopilotEvent(String eventKey) {
+  if (eventKey == null || eventKey.isEmpty()) return false;
+  SQLiteDatabase db = getReadableDatabase();
+  Cursor c = db.rawQuery("SELECT 1 FROM " + AUTOPILOT_TABLE + " WHERE event_key=? LIMIT 1", new String[]{eventKey});
+  try {
+   return c.moveToFirst();
+  } finally {
+   c.close();
+  }
+ }
+
+ synchronized boolean insertAutopilotEvent(FeedbackEngine.ActionEvent ev) {
+  if (ev == null || ev.eventKey.isEmpty()) return false;
+  SQLiteDatabase db = getWritableDatabase();
+  ContentValues cv = new ContentValues();
+  cv.put("ts", ev.ts);
+  cv.put("action", ev.actionType);
+  cv.put("reason", ev.reason);
+  cv.put("orig_val", ev.prevState);
+  cv.put("new_val", ev.newState);
+  cv.put("verified", ev.verified ? 1 : 0);
+  cv.put("event_key", ev.eventKey);
+  cv.put("pkg", ev.pkg);
+  cv.put("uid", ev.uid);
+  cv.put("confidence", ev.confidence);
+  cv.put("expected_outcome", ev.expectedOutcome);
+  cv.put("observed_outcome", ev.observedOutcome);
+  cv.put("outcome_status", ev.outcomeStatus);
+  cv.put("rollback_status", ev.rollbackStatus);
+  cv.put("uncertainty_code", ev.uncertaintyCode);
+  long id = db.insertWithOnConflict(AUTOPILOT_TABLE, null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+  if (id == -1L) return false; // duplicate event_key ignored idempotently
+  db.execSQL(
+   "DELETE FROM " + AUTOPILOT_TABLE + " WHERE id NOT IN ("
+   + "SELECT id FROM " + AUTOPILOT_TABLE + " ORDER BY ts DESC, id DESC LIMIT " + MAX_AUTOPILOT_HISTORY + ")"
+  );
+  PerfMonitor.recordSqliteWrite();
+  return true;
+ }
+
+ synchronized List<FeedbackEngine.ActionEvent> loadRecentAutopilotEvents(int limit) {
+  int lim = Math.max(1, Math.min(MAX_AUTOPILOT_HISTORY, limit));
+  SQLiteDatabase db = getReadableDatabase();
+  Cursor cur = db.query(
+   AUTOPILOT_TABLE,
+   new String[]{"event_key", "ts", "pkg", "uid", "action", "orig_val", "new_val", "reason",
+                "confidence", "expected_outcome", "observed_outcome", "outcome_status",
+                "rollback_status", "uncertainty_code", "verified"},
+   null, null, null, null, "ts DESC, id DESC", String.valueOf(lim)
+  );
+  ArrayList<FeedbackEngine.ActionEvent> out = new ArrayList<>();
+  try {
+   while (cur.moveToNext()) {
+    String ek = cur.isNull(0) ? ("legacy:" + cur.getLong(1) + ":" + cur.getString(4)) : cur.getString(0);
+    out.add(new FeedbackEngine.ActionEvent(
+     ek, cur.getLong(1), cur.isNull(2) ? "" : cur.getString(2), cur.isNull(3) ? -1 : cur.getInt(3),
+     cur.getString(4), cur.getString(5), cur.getString(6), cur.getString(7),
+     cur.isNull(8) ? "insufficient" : cur.getString(8),
+     cur.isNull(9) ? "" : cur.getString(9),
+     cur.isNull(10) ? "" : cur.getString(10),
+     cur.isNull(11) ? FeedbackEngine.OUTCOME_UNKNOWN : cur.getString(11),
+     cur.isNull(12) ? FeedbackEngine.RB_NONE : cur.getString(12),
+     cur.isNull(13) ? "" : cur.getString(13),
+     cur.getInt(14) == 1
+    ));
+   }
+  } finally {
+   cur.close();
+  }
+  PerfMonitor.recordSqliteRead();
+  return out;
+ }
+
+ synchronized void clearAutopilotEvents() {
+  getWritableDatabase().delete(AUTOPILOT_TABLE, null, null);
+  PerfMonitor.recordSqliteWrite();
  }
 
  synchronized void upsertOwnership(SettingsOwnership.Entry e) {

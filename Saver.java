@@ -162,6 +162,8 @@ class Saver {
   return false;
  }
 
+ static long evidenceDeltaStartWallMs() { return EVIDENCE.lastDeltaStartWallMs(); }
+
  private static void evaluateAiRollbacks(Context c, List<Model.Point> rows) {
   if (rows == null || rows.isEmpty()) return;
   synchronized (Saver.class) {
@@ -169,29 +171,77 @@ class Saver {
     Store store = Store.get(c);
     Map<String, AdaptiveAi.ActionRecord> actions = store.loadAiActions();
     long now = System.currentTimeMillis();
+    boolean chgBoundary = isChargingBoundaryActive();
+    String curEpoch = evidenceEpoch();
 
     for (AdaptiveAi.ActionRecord rec : actions.values()) {
-     if(Main.prefs(c).getBoolean("autopilot_stop",false)||!active(c))return;
-     BatteryStatsParser.Report bs=actionDelta(rec.appliedAt);
-     if(rec.beforeMahHr>0.5||rec.beforeWlMinHr>0.5){
-      if(bs==null||!bs.deltaVerified||bs.timeOnBatteryMs<=EvidenceValidator.MIN_ACTION_WINDOW_MS){
-       DiagLog.record(c, "ai", "skip_eval " + rec.pkg, false, 0, EVIDENCE.lastRejectionCode());
-       continue;
-      }
-     }
-     AdaptiveAi.Evaluation ev = AdaptiveAi.evaluateVerified(rec, rows, bs, now);
-     if (ev == null) {
-      DiagLog.record(c, "ai", "skip_eval " + rec.pkg, false, 0, AdaptiveAi.lastEvalRejection());
+     if (Main.prefs(c).getBoolean("autopilot_stop", false) || !active(c)) return;
+     if (rec == null || !AdaptiveAi.STATUS_ACTIVE.equals(rec.status)) continue;
+
+     AppControlEngine.OwnershipRecord own = AppController.loadOwnership(c, rec.pkg);
+     int persistedUid = own != null ? own.uid : -1;
+     int liveUid = AppController.resolveSingleAppUid(c, rec.pkg);
+     BatteryStatsParser.Report bs = actionDelta(rec.appliedAt);
+
+     FeedbackEngine.FeedbackResult res = FeedbackEngine.evaluateComparable(
+      new FeedbackEngine.EvalRequest(
+       rec, persistedUid, liveUid, curEpoch, 0L,
+       bs, evidenceDeltaStartWallMs(), evidenceSnapshotWallMs(),
+       now, EvidenceValidator.MAX_EVIDENCE_AGE_MS, chgBoundary
+      )
+     );
+
+     if (res.isUnknown() || res.isIdentityMismatch() || res.updated == null) {
+      if (res.event != null) store.insertAutopilotEvent(res.event);
+      DiagLog.record(c, "ai", "skip_eval " + rec.pkg, false, 0, res.uncertaintyCode);
       continue;
      }
-     if (ev.shouldRollback) {
-      if(!AppController.restoreApp(c, rec.pkg, rec.prevBucket,rec.level))continue;
+
+     String rbStatus = FeedbackEngine.RB_NONE;
+     if (res.shouldRollback) {
+      boolean restored = AppController.restoreApp(c, rec.pkg, rec.prevBucket, rec.level);
+      if (!restored) {
+       AppControlEngine.OwnershipRecord afterOwn = AppController.loadOwnership(c, rec.pkg);
+       String failCode = afterOwn != null ? afterOwn.state : FeedbackEngine.RB_FAILED;
+       if (AppControlEngine.OWN_MANUAL_CONFLICT.equals(failCode)) {
+        rbStatus = FeedbackEngine.RB_MANUAL_CONFLICT;
+       } else if (AppControlEngine.OWN_IDENTITY_MISMATCH.equals(failCode)) {
+        rbStatus = FeedbackEngine.RB_IDENTITY_MISMATCH;
+       } else {
+        rbStatus = FeedbackEngine.RB_FAILED;
+       }
+       String fk = FeedbackEngine.buildEventKey(rec.pkg, persistedUid, rec.appliedAt,
+        AppControlEngine.OWN_MANUAL_CONFLICT.equals(failCode) ? FeedbackEngine.ACTION_MANUAL_CONFLICT : FeedbackEngine.ACTION_ROLLBACK,
+        rbStatus + ":" + (now / 3_600_000L));
+       store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+        fk, now, rec.pkg, persistedUid,
+        AppControlEngine.OWN_MANUAL_CONFLICT.equals(failCode) ? FeedbackEngine.ACTION_MANUAL_CONFLICT : FeedbackEngine.ACTION_ROLLBACK,
+        AppControlEngine.bucketForLevel(AppControlEngine.fromLegacyActionLevel(rec.level)),
+        rec.prevBucket, rec.reason, res.confidence,
+        res.event != null ? res.event.expectedOutcome : "",
+        res.observedSummary,
+        AppControlEngine.OWN_MANUAL_CONFLICT.equals(failCode) ? FeedbackEngine.OUTCOME_MANUAL_OVERRIDE : res.outcomeStatus,
+        rbStatus, rbStatus, false
+       ));
+       continue;
+      }
+      rbStatus = FeedbackEngine.RB_DONE;
      }
-     store.upsertAiAction(ev.updated);
-     DiagLog.record(c, "ai", (ev.shouldRollback ? "rollback " : "keep ") + rec.pkg, true, 0, ev.note);
+
+     store.upsertAiAction(res.updated);
+     if (res.event != null) {
+      store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+       res.event.eventKey, res.event.ts, res.event.pkg, res.event.uid,
+       res.event.actionType, res.event.prevState, res.event.newState,
+       res.event.reason, res.event.confidence, res.event.expectedOutcome,
+       res.event.observedOutcome, res.event.outcomeStatus,
+       rbStatus, res.event.uncertaintyCode, res.event.verified
+      ));
+     }
+     DiagLog.record(c, "ai", (res.shouldRollback ? "rollback " : "keep ") + rec.pkg, true, 0, res.note);
      if (Notifier.enabled(c)) {
       Notifier.post(c, 50 + Math.abs(rec.pkg.hashCode() % 100),
-       ev.shouldRollback ? Lang.pick("Auto-rollback (Adaptive AI)","تراجع تلقائي (Adaptive AI)") : Lang.pick("Kept optimization (Adaptive AI)","تثبيت تحسين (Adaptive AI)"), ev.note);
+       res.shouldRollback ? Lang.pick("Auto-rollback (Adaptive AI)","تراجع تلقائي (Adaptive AI)") : Lang.pick("Kept optimization (Adaptive AI)","تثبيت تحسين (Adaptive AI)"), res.note);
      }
     }
    } catch (Exception ignored) {

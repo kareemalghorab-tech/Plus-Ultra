@@ -227,6 +227,7 @@ final class EvidenceValidator {
   synchronized BatteryStatsParser.Report displayStats() { return displayStats; }
   synchronized String lastStatusCode() { return lastStatusCode; }
   synchronized String lastRejectionCode() { return lastRejectionCode; }
+  synchronized long lastDeltaStartWallMs() { return decisionDeltaStartWallMs; }
   synchronized long lastDeltaEndWallMs() { return decisionDeltaEndWallMs; }
   synchronized long evidenceGeneration() { return evidenceGen; }
   synchronized String currentEpoch() { return decisionBaseline != null && decisionBaseline.epoch != null ? decisionBaseline.epoch : ""; }

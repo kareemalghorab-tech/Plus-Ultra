@@ -191,7 +191,7 @@ public class Phase2AndroidTest {
  }
 
  private static void testDbConstantsAndModelImmutability() {
-  ok(Store.DB_VERSION == 8, "SQLite schema version preserved at v8");
+  ok(Store.DB_VERSION >= 8, "SQLite schema version forward-compatible with v8+");
   ok(Store.MAX_ROWS == 2000, "history cap preserved at 2000");
   ok(Store.MAX_GPT_HISTORY == 200, "chatgpt_history bounded at 200");
   ok(PowerMode.of(PowerMode.ULTRA_120HZ).keep120Hz, "120Hz invariant preserved for Ultra 120Hz");

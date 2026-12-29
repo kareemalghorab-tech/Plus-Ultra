@@ -115,6 +115,14 @@
 - **Normalized `AppDrain` & UID-bound repeats:** Added `normalizeAppUid()` (multi-user safe), `appDrainMatchesPackageAndUid()`, strict positive UID binding on L2/L3 auth, and `bg_epochs_uid:<pkg>` clearing stale repeats & auth on UID change.
 - **Fresh apply-time reacquisition ([`EvidenceValidator.java`](EvidenceValidator.java), [`Saver.java`](Saver.java), [`Main.java`](Main.java)):** Added monotonic `evidenceGeneration()`; `recheckGate()` reacquires live UID, charging/boundary, verified evidence, epoch, generation, auth, policies, and runtime protections instead of reusing preview inputs.
 
+### Phase 3E — Closed-Loop Feedback, Idempotent SQLite History & AI Dashboard (`3.3-beta`, build `17`, `feat/phase3e-feedback`)
+
+- **Closed-loop feedback engine ([`FeedbackEngine.java`](FeedbackEngine.java)):** Added pure-Java comparable verified **per-UID** pre/post window evaluator (`evaluateComparable()`), `OUTCOME_UNKNOWN` handling (never marks missing/stale/truncated/unverified/charging/incompatible/low-attribution/no-baseline data as kept or rolled back), strict persisted-vs-live UID verification, 7-day cooldown on no-gain/regression rollbacks, deterministic `eventKey` generation, and observational correlation-vs-causation caveat.
+- **Durable idempotent SQLite `autopilot_actions` ([`Store.java`](Store.java), `DB_VERSION = 9`):** Non-destructive migration adding `event_key` (unique index `idx_ap_event_key`, `CONFLICT_IGNORE`), `pkg`, `uid`, `confidence`, `expected_outcome`, `observed_outcome`, `outcome_status`, `rollback_status`, and `uncertainty_code`, bounded to `200` rows.
+- **Runtime wiring & bilingual AI dashboard ([`Saver.java`](Saver.java), [`Main.java`](Main.java)):** `evaluateAiRollbacks()` logs outcomes idempotently and restores strictly via Phase 3D.1 `AppController.restoreApp()` (manual-override and UID-mismatch safe). Added compact EN/AR RTL AI Performance & Feedback Dashboard card in `drawAnalytics()` with history, uncertainty, **Undo**, and **Reset AI learning & history** (preserving raw samples, charges, policies, and active owned records). Zero new polling/wakeups; 120Hz preserved.
+- **Version bump ([`AndroidManifest.xml`](AndroidManifest.xml), [`AppVersion.java`](AppVersion.java)):** Bumped to `3.3-beta` (`versionCode = 17`), preserving package identity `eg.kareem.pulse.save`.
+- **Tests ([`Phase3ETest.java`](Phase3ETest.java), [`test_android/Phase3EAndroidTest.java`](test_android/Phase3EAndroidTest.java)):** Added bilingual pure-Java and Android-helper regression coverage.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.

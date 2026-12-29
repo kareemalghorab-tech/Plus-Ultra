@@ -1,8 +1,8 @@
 # Known Issues & Technical Limitations — Plus Ultra
 
 > **Audited revision:** `main` @ `249962d` (Plus Ultra `3.2`, `versionCode 16`, `minSdkVersion 31`, `targetSdkVersion 35`).  
-> **Merged into `develop`:** PR #1 (`c082b16`, Phase 1–1.2), PR #2 (`b5136f4`, Phase 2–2.1), PR #3 (`f529911`, Phase 3A–3A.2), PR #4 (`98df881`, Phase 3B–3B.2), and PR #5 (`ec8be08`, Phase 3C–3C.1).  
-> **Active PR branch (`feat/phase3d-app-control` → `develop`):** Phase 3D + 3D.1 adds graduated L0–L3 app control ([`AppControlEngine.java`](AppControlEngine.java)), fixes **`BUG-12`** and **`ML-07`**, enforces `bypassCache = true` fresh standby-bucket reads before/after writes & rollbacks, strict `rec.uid` verification on rollback/recovery (no legacy ownership synthesis), normalized `AppDrain` UID/package matching, UID-bound repeat epochs cleared on reinstall, live evidence/boundary reacquisition via monotonic `evidenceGeneration()`, serialized pre-write ownership persistence, crash recovery, manual-override safety, runtime/category protections, `AutopilotEngine` L2 vs L3 separation, and EN/AR preview/stop/undo/rootless guidance. `MIN_AUTO_ATTRIBUTION` stays `0.60` (wakelock-only `0.35` remains L1). Stage 3E awaits review.  
+> **Merged into `develop`:** PR #1 (`c082b16`), PR #2 (`b5136f4`), PR #3 (`f529911`), PR #4 (`98df881`), PR #5 (`ec8be08`), and PR #6 (`dff7385`, Phase 3D–3D.1).  
+> **Active PR branch (`feat/phase3e-feedback` → `develop`):** Phase 3E (`3.3-beta`, `versionCode 17`) adds closed-loop comparable per-UID feedback ([`FeedbackEngine.java`](FeedbackEngine.java)), idempotent SQLite v9 `autopilot_actions` history, safe rollback/manual-override/UID-mismatch handling, and a compact EN/AR AI Performance Dashboard with undo & learning reset (preserving raw data). `MIN_AUTO_ATTRIBUTION` stays `0.60`.  
 > Issue IDs are stable references for [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) and PRs into `develop`.
 
 ---
