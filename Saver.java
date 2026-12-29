@@ -113,6 +113,42 @@ class Saver {
    EvidenceValidator.MAX_EVIDENCE_AGE_MS
   );
  }
+ static synchronized BatteryStatsParser.Report getVerifiedDeltaForApp(String pkg) {
+  if (pkg == null || pkg.isEmpty()) return null;
+  BatteryStatsParser.Report d = EVIDENCE.buildVerifiedActionDelta(
+   0L,
+   android.os.SystemClock.elapsedRealtime(),
+   System.currentTimeMillis(),
+   EvidenceValidator.MAX_EVIDENCE_AGE_MS
+  );
+  if (d == null) return null;
+  for (BatteryStatsParser.AppDrain a : d.topApps) {
+   if (pkg.equals(a.label)) return d;
+  }
+  return null;
+ }
+ static long evidenceSnapshotWallMs() { return EVIDENCE.lastDeltaEndWallMs(); }
+ static long evidenceGeneration() { return EVIDENCE.evidenceGeneration(); }
+ static String evidenceEpoch() { return EVIDENCE.currentEpoch(); }
+ static boolean isChargingBoundaryActive() { return EVIDENCE.isChargingBoundary(); }
+ static void recordVerifiedBgEpochs(Context c) {
+  if (c == null) return;
+  BatteryStatsParser.Report d = EVIDENCE.buildVerifiedActionDelta(
+   0L,
+   android.os.SystemClock.elapsedRealtime(),
+   System.currentTimeMillis(),
+   EvidenceValidator.MAX_EVIDENCE_AGE_MS
+  );
+  if (d == null || !d.deltaVerified || d.epoch == null || d.epoch.isEmpty()) return;
+  String windowKey = d.epoch + ":" + (EVIDENCE.lastDeltaEndWallMs() / 3_600_000L);
+  for (BatteryStatsParser.AppDrain a : d.topApps) {
+   if (!EvidenceValidator.isEligibleForAutoAction(a) || !AppControlEngine.hasPerUidBackgroundEvidence(a, false)) continue;
+   int uid = AppController.resolveSingleAppUid(c, a.label);
+   if (!AppControlEngine.isValidAppUid(uid)) continue;
+   if (!AppControlEngine.appDrainMatchesPackageAndUid(a, a.label, uid)) continue;
+   AppController.recordVerifiedBgEpoch(c, a.label, uid, windowKey);
+  }
+ }
  static BatteryStatsParser.Report getCachedStats() { return EVIDENCE.displayStats(); }
 
  private static boolean hasActiveAiActions(Context c) {
@@ -389,7 +425,7 @@ class Saver {
      data.getInt("budget_charge_hour", 22), data.getInt("budget_target_pct", 20), 15,
      estRate > 0 ? estRate : -1, -1);
     AutopilotEngine.Plan ap = AutopilotEngine.decide(apLv, false, modeLocked, chosenMode, ctx, bf, apLv==3?idlePlan:null, b.level, plugged);
-    tier = ap.canAutoApply ? (bf.pressureHigh || (apLv==3&&idlePlan.allowApply) ? 2 : 1) : 0;
+    tier = ap.canAutoApply ? (bf.pressureHigh || (ap.allowAggressiveIdle&&idlePlan.allowApply) ? 2 : 1) : 0;
     reason = "AI Autopilot (" + ContextEngine.labelAr(ctx) + "): " + ap.reasonAr;
    } else if (profile.id == PowerMode.ULTRA_120HZ) {
     boolean highNeed = (b.level >= 0 && b.level <= 30) || estRate >= 8.0 || (Double.isFinite(b.tempC) && b.tempC >= 37.5);

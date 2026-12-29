@@ -2,8 +2,8 @@
 
 > **Snapshot date:** 2026-12-29  
 > **Baseline commit (`main`):** `249962d` (`Add Plus Ultra 3.2 Android source, bilingual tests and English documentation`)  
-> **Integrated `develop` commit:** `98df881` (PR #1 + PR #2 + PR #3 + PR #4 merged: Phase 1–3B.2)  
-> **Active PR branch:** `feat/phase3c-drain-anomalies` → `develop` (Phase 3C + 3C.1: informational-only personalized drain anomaly detection with active-radio signal isolation, missing-signal fallback honesty, same-incident cooldown fix, and estimated horizon band labels; see [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md))  
+> **Integrated `develop` commit:** `ec8be08` (PR #1–#5 merged: Phase 1–3C.1)  
+> **Active PR branch:** `feat/phase3d-app-control` → `develop` (Phase 3D + 3D.1: graduated L0–L3 app control, `BUG-12`, `ML-07`, strict UID ownership & `AppDrain` matching, live evidence/boundary reacquisition via `evidenceGeneration()`, fresh bucket reads, pre-write ownership, crash recovery, EN/AR preview/stop/undo/rootless guidance; see [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md))  
 > **Status:** Source preview (`3.2`, `versionCode 16`, package `eg.kareem.pulse.save`, `minSdkVersion 31`, `targetSdkVersion 35`, compatibility validation plan includes API 31–37; target device Samsung SM-S741B).
 
 ---

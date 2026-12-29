@@ -201,6 +201,7 @@ final class EvidenceValidator {
   private long decisionDeltaEndWallMs = -1L;
   private String lastStatusCode = "no_diff";
   private String lastRejectionCode = "";
+  private long evidenceGen = 1L;
 
   synchronized void resetAll() {
    displayStats = null;
@@ -220,11 +221,19 @@ final class EvidenceValidator {
    decisionDeltaEndWallMs = -1L;
    lastStatusCode = code;
    lastRejectionCode = code;
+   evidenceGen++;
   }
 
   synchronized BatteryStatsParser.Report displayStats() { return displayStats; }
   synchronized String lastStatusCode() { return lastStatusCode; }
   synchronized String lastRejectionCode() { return lastRejectionCode; }
+  synchronized long lastDeltaEndWallMs() { return decisionDeltaEndWallMs; }
+  synchronized long evidenceGeneration() { return evidenceGen; }
+  synchronized String currentEpoch() { return decisionBaseline != null && decisionBaseline.epoch != null ? decisionBaseline.epoch : ""; }
+  synchronized boolean isChargingBoundary() {
+   return "charging_started".equals(lastStatusCode) || "charging_stopped".equals(lastStatusCode)
+    || "charge_burst".equals(lastStatusCode) || "epoch_changed".equals(lastStatusCode);
+  }
   synchronized boolean hasDecisionDiff() { return decisionDiff != null && !decisionDiff.resetDetected && decisionDiff.epochVerified; }
   synchronized String statusText() { return reasonText(lastStatusCode); }
 
@@ -285,6 +294,7 @@ final class EvidenceValidator {
     decisionUpdatedElapsedMs = nowElapsedMs;
     lastStatusCode = code;
     lastRejectionCode = code;
+    evidenceGen++;
     return new Result(GRADE_INFO, false, code, reasonText(code));
    }
 
@@ -302,6 +312,7 @@ final class EvidenceValidator {
     decisionUpdatedElapsedMs = nowElapsedMs;
     lastStatusCode = vr.reasonCode;
     lastRejectionCode = vr.reasonCode;
+    evidenceGen++;
     return vr;
    }
 
