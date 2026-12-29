@@ -955,6 +955,10 @@ class LocalMl {
   return true;
  }
 
+ static DrainAnomalyEngine.Result detectAnomaly(Model.Point target, List<Model.Point> priorHistory) {
+  return DrainAnomalyEngine.evaluate(target, priorHistory);
+ }
+
  static Anomaly detectAnomaly(double actualRate, double expectedRate) {
   if (actualRate < 0 || expectedRate < 0) {
    return new Anomaly(false, expectedRate, actualRate, 0, Lang.pick("Not enough data to detect anomalies.","لا توجد بيانات كافية لاكتشاف الشذوذ."));

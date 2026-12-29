@@ -379,6 +379,9 @@ final class ForecastEngine {
   sb.append("\n• +1h: ").append(fmtPct(hf.pctIn1h, hf.pctIn1hLow, hf.pctIn1hHigh))
     .append(" | +3h: ").append(fmtPct(hf.pctIn3h, hf.pctIn3hLow, hf.pctIn3hHigh))
     .append(" | +6h: ").append(fmtPct(hf.pctIn6h, hf.pctIn6hLow, hf.pctIn6hHigh));
+  if (hf.calibrated) {
+   sb.append(Lang.pick(" (est. bands — not horizon-calibrated)", " (نطاقات تقديرية — غير معايرة لكل مدى)"));
+  }
   sb.append(String.format(Locale.US, Lang.pick("\n• Target (%02d:00): %.0f%% | Bedtime (%02d:00): %.0f%%", "\n• الهدف (%02d:00): %.0f%% | وقت النوم (%02d:00): %.0f%%"),
    hf.targetHour, hf.pctAtTarget, hf.bedtimeHour, hf.pctAtBedtime));
   sb.append(Lang.pick("\n• Next charge (learned): ", "\n• الشحن التالي (متعلَّم): ")).append(hf.nextCharge.label);
@@ -401,7 +404,7 @@ final class ForecastEngine {
 
  private static String fmtPct(double mid, double low, double high) {
   if (mid < 0) return "—";
-  if (low >= 0 && high >= 0) return String.format(Locale.US, "%.0f%% [%.0f–%.0f]", mid, low, high);
+  if (low >= 0 && high >= 0) return String.format(Locale.US, "%.0f%% [est. %.0f–%.0f]", mid, low, high);
   return String.format(Locale.US, "%.0f%%", mid);
  }
 }

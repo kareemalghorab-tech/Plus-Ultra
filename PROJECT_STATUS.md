@@ -2,8 +2,8 @@
 
 > **Snapshot date:** 2026-12-29  
 > **Baseline commit (`main`):** `249962d` (`Add Plus Ultra 3.2 Android source, bilingual tests and English documentation`)  
-> **Integrated `develop` commit:** `f529911` (PR #1 + PR #2 + PR #3 merged: Phase 1–1.2 + Phase 2–2.1 + Phase 3A–3A.2)  
-> **Active PR branch:** `feat/phase3b-personalized-learning` → `develop` (PR #4, Phase 3B + 3B.1 + 3B.2: `ML-01/04/05/08`, causal incremental learning, continuous ring buffers, offline/live/shadow separation, calibrated budgets, horizon forecasts; see [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md))  
+> **Integrated `develop` commit:** `98df881` (PR #1 + PR #2 + PR #3 + PR #4 merged: Phase 1–3B.2)  
+> **Active PR branch:** `feat/phase3c-drain-anomalies` → `develop` (Phase 3C: informational-only personalized drain anomaly detection, estimated horizon band labels; see [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md))  
 > **Status:** Source preview (`3.2`, `versionCode 16`, package `eg.kareem.pulse.save`, `minSdkVersion 31`, `targetSdkVersion 35`, compatibility validation plan includes API 31–37; target device Samsung SM-S741B).
 
 ---

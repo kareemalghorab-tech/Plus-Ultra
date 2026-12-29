@@ -87,6 +87,13 @@
 - **Confidence & UI ([`Main.java`](Main.java)):** Passed non-overlapping `offlineTests` to `ConfidenceEngine` and displayed Offline, Live pre-issued, and Reconstructed shadow (not live) metrics separately.
 - **Tests ([`Phase3B1Test.java`](Phase3B1Test.java), [`Phase3BTest.java`](Phase3BTest.java)):** Added exact 141-row `advanceWithHistory(..., 2.0)` continuity checks against independent rolling RMSE across recalibrations & restart, shadow continuity without saved forecasts, and model-switch preservation.
 
+### Phase 3C — Personalized Drain Anomaly Detection (`feat/phase3c-drain-anomalies`)
+
+- **Stratified robust anomaly engine ([`DrainAnomalyEngine.java`](DrainAnomalyEngine.java)):** Informational-only Median/MAD detector comparing completed valid intervals strictly against earlier non-overlapping deduplicated history (`>= 25 min` exposure, charging/mixed/duplicate/future excluded). Stratifies by screen regime (`overnight`, `screen_off`, `screen_on`, `mixed`), network, and signal quality with explicit fallback disclosure, 1% battery quantization guard, foreground-use false-positive guard, uncertainty downgrades to `watch`, and 6-hour per-stratum `IncidentTracker` cooldown.
+- **Integrations & UI ([`LocalMl.java`](LocalMl.java), [`ScreenOffOptimizer.java`](ScreenOffOptimizer.java), [`Main.java`](Main.java)):** Added `LocalMl.detectAnomaly(target, priorHistory)`, informational `ScreenOffOptimizer.stepWithBaseline(...)` (`allowApply = false`), and compact EN/AR RTL `Personalized drain check` card in Analytics with zero extra polling, wakeups, actions, or package blame.
+- **Estimated horizon bands ([`ForecastEngine.java`](ForecastEngine.java), [`BatteryBudget.java`](BatteryBudget.java)):** Labeled projected `+1h / +3h / +6h` and `BatteryBudget` bands explicitly as estimates where no horizon-specific calibration exists.
+- **Tests ([`Phase3CTest.java`](Phase3CTest.java)):** Added deterministic EN/AR coverage of spikes, drift, leakage, duplicates, overlaps, foreground use, poor signal, quantization, charging/mixed exclusions, sparse data, cooldown, integrations, and estimated-band labels.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.

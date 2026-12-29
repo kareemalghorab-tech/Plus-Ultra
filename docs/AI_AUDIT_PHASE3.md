@@ -89,14 +89,20 @@
 - **[`Main.java`](../Main.java):** Passed non-overlapping `offlineTests` to `ConfidenceEngine.evaluateWithForecast()`; updated Analytics card to display **Offline**, **Live pre-issued**, and **Reconstructed shadow (not live)** metrics separately alongside `[recalibs, switches]`.
 - **[`Phase3B1Test.java`](../Phase3B1Test.java) & [`Phase3BTest.java`](../Phase3BTest.java):** Verified exact reviewer reproduction (`makeDiurnalSeries(141, ..., 42L, 0.3)` + `advanceWithHistory(..., 2.0)`) against independent rolling RMSE arithmetic across multiple recalibrations and a v3 serialize/deserialize restart, plus shadow continuity without saved forecasts and model-switch preservation.
 
+### Phase 3C — Lightweight Personalized Drain Anomaly Detection (Informational Only)
+
+- **[`DrainAnomalyEngine.java`](../DrainAnomalyEngine.java):** Pure-Java stratified anomaly detector comparing completed valid intervals strictly against earlier, non-overlapping, deduplicated personal history (`h.timestamp <= targetStartTs`, `>= 25 min` exposure, no level-rise/charging, latest 60 per stratum). Stratifies by screen regime (`overnight`, `screen_off`, `screen_on`, `mixed`), network (`wifi`, `cell`, `offline`, `unknown`), and measured signal (`poor`, `normal`, `unknown`) with explicit fallback disclosure (`exact` → `relaxed_signal` → `relaxed_network`, never mixing `mixed` vs pure). Uses robust Median / MAD (`1.4826 * MAD`, floored at `0.25`), 1% battery quantization guard (`60 / durationMin`), foreground-use false-positive guard (`screen_on` requires `>= 4.5%/h` excess & `>= 1.8x` & `z >= 3.5`), uncertainty downgrade to `watch` for unmatched poor signal / sparse baselines (`6..9`), and a bounded in-memory 6-hour per-stratum `IncidentTracker` cooldown.
+- **Integrations ([`LocalMl.java`](../LocalMl.java), [`ScreenOffOptimizer.java`](../ScreenOffOptimizer.java), [`Main.java`](../Main.java)):** Added `LocalMl.detectAnomaly(target, priorHistory)` and `ScreenOffOptimizer.stepWithBaseline(...)` (strictly `allowApply = false`, informational only). Added compact EN/AR RTL `Personalized drain check` card in `drawAnalytics()` using already-loaded `rows` with zero extra polling, wakeups, actions, or package blame.
+- **Horizon band labeling ([`ForecastEngine.java`](../ForecastEngine.java), [`BatteryBudget.java`](../BatteryBudget.java)):** Labeled `+1h / +3h / +6h` and `BatteryBudget` bands explicitly as **estimates** (`est. band` / `نطاق تقديري`) where no horizon-specific calibration exists.
+- **Limitations:** `IncidentTracker` cooldown state is in-memory per process (resets on app restart); signal stratification depends on `wifiRssi`/`cellLevel` being captured; physical-device validation on SM-S741B (Android 17 / API 37) is still pending before any sensitivity tuning claims.
+
 > **Note for Phase 3D (Wakelock-only Attribution = `0.35`):** Single-package apps with valid background wakelock evidence but missing per-UID mAh (`UNKNOWN`) intentionally retain `attributionScore = 0.35` (recommendation-grade). Do **not** lower `EvidenceValidator.MIN_AUTO_ATTRIBUTION` (`0.60`) to admit wakelock-only apps into autonomous restriction; evaluate explicit opt-in or corroborating multi-metric policy separately during Phase 3D design review.
 
 ---
 
 ## 3. Staged Roadmap & Remaining Work
 
-- **3C (next after 3B review):** Robust anomaly detection & personalized screen-off baselines (Wi-Fi vs cellular, signal, overnight vs day).
-- **3D:** Graduated L0–L3 app control with full policy sync (`BUG-12`), `ML-07` fix, expanded protection categories, Level 2 vs Level 3 separation, and review of wakelock-only `0.35` recommendation-grade attribution (keeping `MIN_AUTO_ATTRIBUTION = 0.60`).
+- **3D (next after 3C review):** Graduated L0–L3 app control with full policy sync (`BUG-12`), `ML-07` fix, expanded protection categories, Level 2 vs Level 3 separation, and review of wakelock-only `0.35` recommendation-grade attribution (keeping `MIN_AUTO_ATTRIBUTION = 0.60`).
 - **3E:** Closed-loop `autopilot_actions` SQLite persistence, matched-window evaluation (`ML-02`), bilingual AI dashboard, undo & learning reset controls.
 
 ---

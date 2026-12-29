@@ -92,7 +92,7 @@ class BatteryBudget {
 
   boolean pressure = projected < targetPct || currentLevel <= minReservePct + 5;
   String bandNote = calibrated
-   ? String.format(Locale.US, Lang.pick(" [%.0f–%.0f%%, %d%% chance]"," [%.0f–%.0f%%، احتمال %d%%]"), lowPct, highPct, prob)
+   ? String.format(Locale.US, Lang.pick(" [est. band %.0f–%.0f%%, ~%d%% est. chance]"," [نطاق تقديري %.0f–%.0f%%، احتمال تقديري ~%d%%]"), lowPct, highPct, prob)
    : Lang.pick(" [uncalibrated — need 10+ tests]"," [غير معاير — يحتاج 10+ اختبار]");
   String msg = pressure
    ? String.format(Locale.US, Lang.pick("Budget pressure: est. %.0f%% by %02d:00%s (below %d%% target). Safe budget %.1f%%/hr.","ضغط ميزانية: المتوقع %.0f%% عند %02d:00%s (أقل من هدفك %d%%). الميزانية الآمنة %.1f%%/س."), projected, nextChargeHour, bandNote, targetPct, budget)
