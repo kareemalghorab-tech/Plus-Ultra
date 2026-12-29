@@ -26,7 +26,9 @@ public class Phase1AndroidTest {
   testLinkPauseLifecycle();
   testChargeFlushWith();
   testChargePendingQueueReplugFailuresRestartDedup();
+  testChargeCommitFailureInjection();
   testRenderCoordinatorSafety();
+  testOptimizationCoordinatorDecoupled();
   testReportCacheLifecycleAndPrivacy();
   testDiagnosticZipPrivacyAndDedup();
   System.out.println("Phase1AndroidTest OK (" + passed + " checks)");
@@ -119,6 +121,71 @@ public class Phase1AndroidTest {
   ok(big.get(0).startTs == 16000L, "oldest sessions dropped only past MAX_PENDING_QUEUE");
  }
 
+ private static void testChargeCommitFailureInjection() {
+  final ChargeTracker.Session older = new ChargeTracker.Session(1000L, 400000L, 20, 50, 1000000L, 2500000L, 35.0, 1500, 2000, 1, 5000.0);
+  final ChargeTracker.Session newer = new ChargeTracker.Session(500000L, 900000L, 40, 80, 2000000L, 4000000L, 37.0, 1900, 2600, 1, 5000.0);
+  final List<ChargeTracker.Session> existing = Collections.singletonList(older);
+
+  // 1) Normal enqueue: commit() succeeds -> durableInPrefs=true, directPersist untouched
+  boolean[] directCalled = {false};
+  ChargeRecorder.QueueStateStore okStore = new ChargeRecorder.QueueStateStore() {
+   public boolean commitQueueAndClearActive(List<ChargeTracker.Session> q) { return true; }
+   public boolean commitQueue(List<ChargeTracker.Session> q) { return true; }
+   public boolean commitClearActive() { return true; }
+  };
+  ChargeRecorder.EnqueueOutcome eOk = ChargeRecorder.enqueueDurable(existing, newer, okStore, s -> { directCalled[0] = true; return true; });
+  ok(eOk.durableInPrefs && !eOk.persistedDirectly && !eOk.retainedInMemory && !directCalled[0] && eOk.queue.size() == 2,
+   "successful commit marks session durable in prefs without calling direct SQLite fallback");
+
+  // 2) Prefs commit() fails, SQLite succeeds -> persistedDirectly=true, no silent loss, clearActive attempted
+  boolean[] clearAttempted = {false};
+  Set<String> dbRows = new LinkedHashSet<>();
+  ChargeRecorder.QueueStateStore failCommitStore = new ChargeRecorder.QueueStateStore() {
+   public boolean commitQueueAndClearActive(List<ChargeTracker.Session> q) { return false; }
+   public boolean commitQueue(List<ChargeTracker.Session> q) { return false; }
+   public boolean commitClearActive() { clearAttempted[0] = true; return false; }
+  };
+  ChargeRecorder.EnqueueOutcome eDirect = ChargeRecorder.enqueueDurable(existing, newer, failCommitStore, s -> {
+   dbRows.add(ChargeRecorder.PendingQueue.keyOf(s));
+   return true;
+  });
+  ok(!eDirect.durableInPrefs && eDirect.persistedDirectly && !eDirect.retainedInMemory && clearAttempted[0],
+   "prefs commit failure falls back directly to SQLite and attempts clearActive");
+  ok(eDirect.queue.size() == 1 && eDirect.queue.get(0).startTs == older.startTs,
+   "older unsaved session preserved intact during direct SQLite fallback");
+  ok(dbRows.size() == 1, "completed session persisted directly into SQLite");
+
+  // 3) Both prefs commit() AND SQLite fail/throw -> retainedInMemory=true, queue keeps both older & newer
+  ChargeRecorder.EnqueueOutcome eBothFail = ChargeRecorder.enqueueDurable(existing, newer, failCommitStore, s -> {
+   throw new RuntimeException("sqlite locked");
+  });
+  ok(!eBothFail.durableInPrefs && !eBothFail.persistedDirectly && eBothFail.retainedInMemory && eBothFail.queue.size() == 2,
+   "dual prefs+SQLite failure retains session in memory and never overwrites older unsaved session");
+
+  // 4) Drain succeeds in SQLite, ack commitQueue() fails -> ackFailed=true, retry stays idempotent (no duplicate)
+  ChargeRecorder.DrainOutcome dAckFail = ChargeRecorder.drainDurable(eBothFail.queue, s -> {
+   dbRows.add(ChargeRecorder.PendingQueue.keyOf(s));
+   return true;
+  }, failCommitStore);
+  ok(dAckFail.flushed == 2 && !dAckFail.persistFailed && dAckFail.ackFailed && dAckFail.remaining.isEmpty(),
+   "drain explicitly reports ackFailed when commitQueue returns false after SQLite insert");
+  ok(dbRows.size() == 2, "idempotent DB contains exactly 2 unique sessions");
+
+  // 5) Retry drain when prefs commit recovers -> ackFailed=false, queue cleared cleanly with 0 duplicates
+  ChargeRecorder.DrainOutcome dAckOk = ChargeRecorder.drainDurable(eBothFail.queue, s -> {
+   dbRows.add(ChargeRecorder.PendingQueue.keyOf(s));
+   return true;
+  }, okStore);
+  ok(dAckOk.flushed == 2 && !dAckOk.persistFailed && !dAckOk.ackFailed && dAckOk.remaining.isEmpty() && dbRows.size() == 2,
+   "recovered ack commit clears queue idempotently with zero duplicate rows");
+
+  // 6) Drain partial SQLite failure + ack failure both reported explicitly
+  int[] n = {0};
+  ChargeRecorder.DrainOutcome dBoth = ChargeRecorder.drainDurable(eBothFail.queue, s -> ++n[0] == 1, failCommitStore);
+  ok(dBoth.flushed == 1 && dBoth.persistFailed && dBoth.ackFailed && dBoth.remaining.size() == 1,
+   "drain reports both persistFailed and ackFailed explicitly");
+ }
+
  private static void testRenderCoordinatorSafety() {
   Main.RenderCoordinator rc = new Main.RenderCoordinator();
 
@@ -127,25 +194,53 @@ public class Phase1AndroidTest {
   int g2 = rc.nextGen();
   ok(!rc.isLatest(g1) && rc.isLatest(g2), "older generation marked stale immediately");
 
-  // Coalescing rapid bursts
-  ok(rc.tryAcquireRun(false), "first render acquires run");
-  ok(!rc.tryAcquireRun(false), "second render coalesced");
-  ok(!rc.tryAcquireRun(true), "third forced render coalesced preserving force flag");
+  // Coalescing rapid bursts (UI rendering only)
+  ok(rc.tryAcquireRun(), "first render acquires run");
+  ok(!rc.tryAcquireRun(), "second render coalesced");
+  ok(!rc.tryAcquireRun(), "third render coalesced");
   ok(rc.finishRunAndShouldRerun(), "exactly one coalesced rerun triggered");
-  ok(rc.consumePendingForceOptimize(), "pendingForceOptimize preserved across coalesce");
   ok(!rc.finishRunAndShouldRerun(), "no extra rerun after coalesced pass finishes");
+ }
 
-  // Navigation does NOT trigger sample()/Saver.run()
-  ok(!rc.shouldRunOptimize(false, false, 100_000L), "navigation skips optimization");
+ private static void testOptimizationCoordinatorDecoupled() {
+  Main.RenderCoordinator rc = new Main.RenderCoordinator();
+  Main.OptimizationCoordinator oc = new Main.OptimizationCoordinator();
 
-  // Auto-optimize throttling (once per 60s)
-  ok(rc.shouldRunOptimize(true, false, 100_000L), "first auto-optimize allowed");
-  ok(!rc.shouldRunOptimize(true, false, 120_000L), "repeat auto-optimize inside 60s skipped");
-  ok(rc.shouldRunOptimize(true, false, 160_000L), "auto-optimize allowed again after 60s");
+  // Exact Phase 1.2 reviewer reproduction: explicit optimization requested,
+  // then rapid navigation invalidates 5 UI render generations BEFORE worker runs.
+  ok(oc.request(true, 10_000L), "explicit optimize starts serialized worker");
+  ok(oc.hasPendingForce() && oc.isRunning(), "force request preserved until actual execution start");
+  for (int i = 0; i < 5; i++) rc.nextGen();
+  ok(oc.hasPendingForce(), "rapid UI navigation NEVER cancels pending explicit optimization");
+  ok(oc.lastAutoRunMs() == 0L, "throttle timestamp NOT updated before execution");
+  ok(oc.claimNextRun(10_050L), "worker still claims explicit optimization after navigation storm");
+  ok(!oc.hasPendingForce(), "force flag consumed ONLY upon actual execution start");
 
-  // Explicit user action forces optimize immediately and resets throttle window
-  ok(rc.shouldRunOptimize(false, true, 161_000L), "forceOptimize bypasses throttle and navigation flag");
-  ok(!rc.shouldRunOptimize(true, false, 170_000L), "forceOptimize resets auto-optimize throttle timestamp");
+  // Failed execution must NOT advance auto-optimize throttle timestamp
+  oc.markExecuted(10_100L, false);
+  ok(oc.lastAutoRunMs() == 0L, "failed execution does NOT advance throttle timestamp");
+
+  // Rapid additional requests while running coalesce safely into ONE follow-up pass
+  ok(!oc.request(true, 10_110L), "concurrent force request coalesced (no concurrent Saver.run)");
+  ok(!oc.request(false, 10_120L), "concurrent auto request coalesced");
+  ok(oc.finishRunAndShouldContinue(10_130L), "coalesced follow-up pass scheduled for latest config");
+  ok(oc.claimNextRun(10_140L), "follow-up pass claims coalesced force request");
+  oc.markExecuted(10_200L, true);
+  ok(oc.lastAutoRunMs() == 10_200L, "throttle timestamp updated ONLY after successful completion");
+  ok(!oc.finishRunAndShouldContinue(10_201L) && !oc.isRunning(), "worker returns idle after draining");
+
+  // Auto-optimize throttling (60s window)
+  ok(!oc.request(false, 40_000L), "auto-optimize inside 60s window skipped");
+  ok(oc.request(false, 70_200L), "auto-optimize allowed once 60s window elapses");
+  ok(oc.claimNextRun(70_210L), "auto-optimize claimed inside worker");
+  oc.markExecuted(70_300L, true);
+  ok(!oc.finishRunAndShouldContinue(70_301L), "no extra rerun after auto-optimize");
+
+  // Explicit force bypasses throttle window immediately
+  ok(oc.request(true, 70_500L), "force optimize bypasses 60s throttle");
+  ok(oc.claimNextRun(70_510L), "forced optimize executes immediately");
+  oc.markExecuted(70_550L, true);
+  ok(!oc.finishRunAndShouldContinue(70_551L), "idle after forced run");
  }
 
  private static void testReportCacheLifecycleAndPrivacy() throws Exception {

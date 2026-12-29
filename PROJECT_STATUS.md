@@ -2,7 +2,7 @@
 
 > **Snapshot date:** 2026-12-28  
 > **Baseline commit (`main`):** `249962d` (`Add Plus Ultra 3.2 Android source, bilingual tests and English documentation`)  
-> **Active PR branch:** `fix/phase1-stability` → `develop` (PR #1, Phase 1 + 1.1 stabilization)  
+> **Active PR branch:** `fix/phase1-stability` → `develop` (PR #1, Phase 1 + 1.1 + 1.2 stabilization)  
 > **Status:** Source preview (`3.2`, `versionCode 16`, package `eg.kareem.pulse.save`, `minSdkVersion 31`, `targetSdkVersion 35`, compatibility validation plan includes API 31–37).
 
 ---

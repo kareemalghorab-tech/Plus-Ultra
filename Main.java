@@ -29,49 +29,30 @@ public class Main extends Activity {
  private static final int REQ_EXPORT_DIAG_ZIP_FULL = 108;
  private static final long CACHED_STATS_MAX_AGE_MS = 5 * 60 * 1000L;
  private final RenderCoordinator renderCoord = new RenderCoordinator();
+ private final OptimizationCoordinator optCoord = new OptimizationCoordinator();
  private int nextReportReqCode = ReportCache.REQ_BASE - 1;
 
  /**
-  * Pure-Java render coalescing, staleness cancellation, and optimization
-  * throttling coordinator (unit-testable without Android).
+  * Pure-Java UI render coalescing and staleness coordinator.
+  * Strictly scoped to UI rendering so rapid navigation can NEVER cancel or
+  * drop background optimization requests.
   */
  static final class RenderCoordinator {
-  static final long AUTO_OPTIMIZE_MIN_INTERVAL_MS = 60_000L;
   private final java.util.concurrent.atomic.AtomicInteger latestGen = new java.util.concurrent.atomic.AtomicInteger(0);
   private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(false);
   private final java.util.concurrent.atomic.AtomicBoolean dirty = new java.util.concurrent.atomic.AtomicBoolean(false);
-  private final java.util.concurrent.atomic.AtomicBoolean pendingForceOptimize = new java.util.concurrent.atomic.AtomicBoolean(false);
-  private volatile long lastAutoOptimizeMs = 0L;
 
   int nextGen() { return latestGen.incrementAndGet(); }
   int currentGen() { return latestGen.get(); }
   boolean isLatest(int gen) { return gen == latestGen.get(); }
 
-  synchronized boolean shouldRunOptimize(boolean allowAutoOptimize, boolean forceOptimize, long nowMs) {
-   if (forceOptimize) {
-    lastAutoOptimizeMs = nowMs;
-    return true;
-   }
-   if (!allowAutoOptimize) return false;
-   if (lastAutoOptimizeMs <= 0L || (nowMs - lastAutoOptimizeMs) >= AUTO_OPTIMIZE_MIN_INTERVAL_MS) {
-    lastAutoOptimizeMs = nowMs;
-    return true;
-   }
-   return false;
-  }
-
-  boolean tryAcquireRun(boolean forceOptimize) {
-   if (forceOptimize) pendingForceOptimize.set(true);
+  boolean tryAcquireRun() {
    if (running.compareAndSet(false, true)) {
     dirty.set(false);
     return true;
    }
    dirty.set(true);
    return false;
-  }
-
-  boolean consumePendingForceOptimize() {
-   return pendingForceOptimize.getAndSet(false);
   }
 
   boolean finishRunAndShouldRerun() {
@@ -83,6 +64,93 @@ public class Main extends Activity {
     return true;
    }
    return false;
+  }
+ }
+
+ /**
+  * Pure-Java decoupled background optimization coordinator.
+  * - Never cancelled by UI navigation or render staleness.
+  * - Preserves pending requests until claimed by an actual execution attempt.
+  * - Updates auto-optimize throttling timestamps ONLY after execution completes.
+  * - Coalesces redundant requests safely and prevents concurrent Saver.run() calls.
+  */
+ static final class OptimizationCoordinator {
+  static final long AUTO_MIN_INTERVAL_MS = 60_000L;
+  private final Object lock = new Object();
+  private boolean running = false;
+  private boolean pendingAuto = false;
+  private boolean pendingForce = false;
+  private long lastAutoRunMs = 0L;
+
+  private boolean isAutoDueLocked(long nowMs) {
+   return lastAutoRunMs <= 0L || (nowMs - lastAutoRunMs) >= AUTO_MIN_INTERVAL_MS;
+  }
+
+  /** Returns true if caller must launch a serialized worker drain. */
+  boolean request(boolean force, long nowMs) {
+   synchronized (lock) {
+    if (force) {
+     pendingForce = true;
+    } else {
+     pendingAuto = true;
+    }
+    if (running) return false;
+    if (pendingForce || (pendingAuto && isAutoDueLocked(nowMs))) {
+     running = true;
+     return true;
+    }
+    pendingAuto = false;
+    return false;
+   }
+  }
+
+  /** Consumes pending work ONLY at actual execution start inside the worker. */
+  boolean claimNextRun(long nowMs) {
+   synchronized (lock) {
+    if (pendingForce) {
+     pendingForce = false;
+     pendingAuto = false;
+     return true;
+    }
+    if (pendingAuto && isAutoDueLocked(nowMs)) {
+     pendingAuto = false;
+     return true;
+    }
+    pendingAuto = false;
+    return false;
+   }
+  }
+
+  /** Records completion timestamp ONLY after actual execution finishes cleanly. */
+  void markExecuted(long finishedAtMs, boolean succeeded) {
+   synchronized (lock) {
+    if (succeeded) lastAutoRunMs = finishedAtMs;
+   }
+  }
+
+  /** Returns true if a coalesced follow-up optimization pass must run immediately. */
+  boolean finishRunAndShouldContinue(long nowMs) {
+   synchronized (lock) {
+    if (pendingForce || (pendingAuto && isAutoDueLocked(nowMs))) {
+     running = true;
+     return true;
+    }
+    pendingAuto = false;
+    running = false;
+    return false;
+   }
+  }
+
+  boolean hasPendingForce() {
+   synchronized (lock) { return pendingForce; }
+  }
+
+  boolean isRunning() {
+   synchronized (lock) { return running; }
+  }
+
+  long lastAutoRunMs() {
+   synchronized (lock) { return lastAutoRunMs; }
   }
  }
 
@@ -614,7 +682,7 @@ public class Main extends Activity {
 
  protected void onResume() {
   super.onResume();
-  if(!recovering)content.post(()->{if(isUiAlive()&&!recovering)draw(true,false);});
+  if(!recovering)content.post(()->{if(isUiAlive()&&!recovering){requestOptimization(false);draw();}});
  }
 
  private void toggleLearning() {
@@ -1162,42 +1230,67 @@ public class Main extends Activity {
   }
  }
 
- private void draw(){ draw(false, false); }
- private void drawNoOptimize(){ draw(false, false); }
- private void drawAndOptimize(){ draw(true, true); }
- private void draw(boolean allowAutoOptimize, boolean forceOptimize){
+ private void draw(){
   if(recovering)return;
-  try{renderPage(allowAutoOptimize, forceOptimize);}catch(RuntimeException|LinkageError ex){recovery(report(ex));}
+  try{renderPage();}catch(RuntimeException|LinkageError ex){recovery(report(ex));}
  }
- private void renderPage(boolean allowAutoOptimize, boolean forceOptimize) {
-  version = renderCoord.nextGen();
-  renderTabs();
-  if (!renderCoord.tryAcquireRun(forceOptimize)) return;
-  scheduleRenderPass(allowAutoOptimize);
+ private void drawAndOptimize(){
+  requestOptimization(true);
+  draw();
  }
- private void scheduleRenderPass(boolean allowAutoOptimize) {
-  final int gen = renderCoord.currentGen();
-  final int tab = activeTab;
-  final boolean showDetail = detail;
-  final boolean doForce = renderCoord.consumePendingForceOptimize();
+ private void requestOptimization(boolean force) {
+  final long now = java.lang.System.currentTimeMillis();
+  if (!optCoord.request(force, now)) return;
+  scheduleOptimizationDrain();
+ }
+ private void scheduleOptimizationDrain() {
   final Context appCtx = getApplicationContext();
   BG_EXECUTOR.execute(() -> {
+   boolean ranAny = false;
    try {
-    if (!renderCoord.isLatest(gen)) return;
-    final boolean runOpt = renderCoord.shouldRunOptimize(allowAutoOptimize, doForce, java.lang.System.currentTimeMillis());
-    if (runOpt) {
+    // Do NOT check renderCoord.isLatest(): UI navigation must never cancel optimization.
+    if (optCoord.claimNextRun(java.lang.System.currentTimeMillis())) {
+     boolean ok = true;
      try {
       sample(appCtx);
      } catch (RuntimeException | LinkageError ex) {
+      ok = false;
       android.util.Log.w("PulseK", "Background sample failed", ex);
      }
-     if (!renderCoord.isLatest(gen)) return;
      try {
       Saver.run(appCtx, false);
      } catch (RuntimeException | LinkageError ex) {
+      ok = false;
       android.util.Log.w("PulseK", "Background Saver.run failed", ex);
      }
+     optCoord.markExecuted(java.lang.System.currentTimeMillis(), ok);
+     ranAny = true;
     }
+   } catch (RuntimeException | LinkageError ex) {
+    android.util.Log.w("PulseK", "Background optimization pass failed", ex);
+   } finally {
+    if (optCoord.finishRunAndShouldContinue(java.lang.System.currentTimeMillis())) {
+     scheduleOptimizationDrain();
+    }
+   }
+   if (ranAny) {
+    runOnUiIfAlive(() -> { if (!recovering) draw(); });
+   }
+  });
+ }
+ private void renderPage() {
+  version = renderCoord.nextGen();
+  renderTabs();
+  if (!renderCoord.tryAcquireRun()) return;
+  scheduleRenderPass();
+ }
+ private void scheduleRenderPass() {
+  final int gen = renderCoord.currentGen();
+  final int tab = activeTab;
+  final boolean showDetail = detail;
+  final Context appCtx = getApplicationContext();
+  BG_EXECUTOR.execute(() -> {
+   try {
     if (!renderCoord.isLatest(gen)) return;
     final BatteryInfo.Snapshot snap = BatteryInfo.read(appCtx);
     final List<Model.Point> rows;
@@ -1248,7 +1341,7 @@ public class Main extends Activity {
     runOnUiIfAlive(() -> { if (!recovering) recovery(trace); });
    } finally {
     if (renderCoord.finishRunAndShouldRerun()) {
-     scheduleRenderPass(false);
+     scheduleRenderPass();
     }
    }
   });

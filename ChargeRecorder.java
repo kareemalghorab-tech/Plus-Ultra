@@ -162,6 +162,95 @@ class ChargeRecorder {
   return new ChargeTracker.Session(startTs, endTs, startLvl, endLvl, startUah, endUah, peakTemp, avgMa, maxMa, plugType, cap);
  }
 
+ private static final java.util.List<ChargeTracker.Session> volatileUnsaved = new java.util.ArrayList<>();
+
+ interface QueueStateStore {
+  boolean commitQueueAndClearActive(java.util.List<ChargeTracker.Session> queue);
+  boolean commitQueue(java.util.List<ChargeTracker.Session> queue);
+  boolean commitClearActive();
+ }
+
+ static final class DrainOutcome {
+  final java.util.List<ChargeTracker.Session> remaining;
+  final int flushed;
+  final boolean persistFailed;
+  final boolean ackFailed;
+
+  DrainOutcome(java.util.List<ChargeTracker.Session> remaining, int flushed, boolean persistFailed, boolean ackFailed) {
+   this.remaining = remaining;
+   this.flushed = flushed;
+   this.persistFailed = persistFailed;
+   this.ackFailed = ackFailed;
+  }
+ }
+
+ static final class EnqueueOutcome {
+  final java.util.List<ChargeTracker.Session> queue;
+  final boolean durableInPrefs;
+  final boolean persistedDirectly;
+  final boolean retainedInMemory;
+
+  EnqueueOutcome(java.util.List<ChargeTracker.Session> queue, boolean durableInPrefs, boolean persistedDirectly, boolean retainedInMemory) {
+   this.queue = queue;
+   this.durableInPrefs = durableInPrefs;
+   this.persistedDirectly = persistedDirectly;
+   this.retainedInMemory = retainedInMemory;
+  }
+ }
+
+ /**
+  * Pure-Java helper: drains pending sessions and checks the queue-ack commit() result.
+  * If commit fails after a successful SQLite insert, items stay unacked and the next
+  * retry is safe because Store.insertCharge() is idempotent on (start_ts, end_ts).
+  */
+ static DrainOutcome drainDurable(java.util.List<ChargeTracker.Session> queue,
+                                  java.util.function.Predicate<ChargeTracker.Session> persist,
+                                  QueueStateStore store) {
+  if (queue == null || queue.isEmpty()) {
+   return new DrainOutcome(new java.util.ArrayList<ChargeTracker.Session>(), 0, false, false);
+  }
+  DrainResult res = PendingQueue.drain(queue, persist);
+  boolean ackFailed = false;
+  if (res.flushed > 0) {
+   if (!store.commitQueue(res.remaining)) {
+    ackFailed = true;
+   }
+  }
+  return new DrainOutcome(res.remaining, res.flushed, res.failed, ackFailed);
+ }
+
+ /**
+  * Pure-Java helper: never assumes an enqueue is durable if commit() returns false.
+  * Falls back to direct idempotent SQLite persistence, and retains the session in
+  * memory if both SharedPreferences and SQLite fail.
+  */
+ static EnqueueOutcome enqueueDurable(java.util.List<ChargeTracker.Session> current,
+                                      ChargeTracker.Session completed,
+                                      QueueStateStore store,
+                                      java.util.function.Predicate<ChargeTracker.Session> directPersist) {
+  java.util.List<ChargeTracker.Session> next = PendingQueue.enqueue(current, completed);
+  if (store.commitQueueAndClearActive(next)) {
+   return new EnqueueOutcome(next, true, false, false);
+  }
+  // commit() failed — do NOT assume enqueue is durable; try direct SQLite write.
+  boolean savedDirect = false;
+  try {
+   savedDirect = directPersist.test(completed);
+  } catch (RuntimeException ex) {
+   savedDirect = false;
+  }
+  if (savedDirect) {
+   // Best-effort active reset; even if this fails, SQLite UNIQUE(start_ts, end_ts)
+   // prevents duplicate rows on the next retry.
+   store.commitClearActive();
+   java.util.List<ChargeTracker.Session> base = current == null
+    ? new java.util.ArrayList<ChargeTracker.Session>()
+    : new java.util.ArrayList<ChargeTracker.Session>(current);
+   return new EnqueueOutcome(base, false, true, false);
+  }
+  return new EnqueueOutcome(next, false, false, true);
+ }
+
  private static SharedPreferences.Editor clearActiveKeys(SharedPreferences.Editor e) {
   return e.remove("active")
    .remove("pending_end_ts")
@@ -183,41 +272,83 @@ class ChargeRecorder {
   return e.putString(KEY_PENDING_QUEUE, serialized);
  }
 
- private static java.util.List<ChargeTracker.Session> drainPersistedQueue(Context c, SharedPreferences sp, java.util.List<ChargeTracker.Session> queue) {
-  if (queue.isEmpty()) return queue;
-  DrainResult res = PendingQueue.drain(queue, s -> Store.get(c).insertCharge(s));
-  if (res.flushed > 0) {
-   writeQueue(sp.edit(), res.remaining).commit();
+ private static QueueStateStore prefsStore(final SharedPreferences sp) {
+  return new QueueStateStore() {
+   public boolean commitQueueAndClearActive(java.util.List<ChargeTracker.Session> queue) {
+    return writeQueue(clearActiveKeys(sp.edit()), queue).commit();
+   }
+   public boolean commitQueue(java.util.List<ChargeTracker.Session> queue) {
+    return writeQueue(sp.edit(), queue).commit();
+   }
+   public boolean commitClearActive() {
+    return clearActiveKeys(sp.edit()).commit();
+   }
+  };
+ }
+
+ private static void syncVolatileRecovery(java.util.List<ChargeTracker.Session> queue) {
+  volatileUnsaved.clear();
+  if (queue != null) volatileUnsaved.addAll(queue);
+ }
+
+ private static java.util.List<ChargeTracker.Session> drainPersistedQueue(Context c, QueueStateStore qStore, java.util.List<ChargeTracker.Session> queue) {
+  if (queue.isEmpty()) {
+   volatileUnsaved.clear();
+   return queue;
   }
-  if (res.failed) {
-   android.util.Log.w("PulseK", "ChargeRecorder deferred " + res.remaining.size() + " pending session(s) for retry");
+  DrainOutcome out = drainDurable(queue, s -> Store.get(c).insertCharge(s), qStore);
+  if (out.ackFailed) {
+   android.util.Log.w("PulseK", "ChargeRecorder failed to commit updated pending_queue; retry remains idempotent (" + out.remaining.size() + " left)");
   }
-  return res.remaining;
+  if (out.persistFailed) {
+   android.util.Log.w("PulseK", "ChargeRecorder deferred " + out.remaining.size() + " pending session(s) for retry");
+  }
+  syncVolatileRecovery(out.remaining);
+  return out.remaining;
  }
 
  static synchronized void update(Context c, BatteryInfo.Snapshot s) {
   if (s == null || s.level < 0) return;
   SharedPreferences sp = c.getSharedPreferences(PREFS, 0);
+  QueueStateStore qStore = prefsStore(sp);
   long now = System.currentTimeMillis();
   boolean charging = s.isChargingOrFull();
   boolean active = sp.getBoolean("active", false);
   long legacyPendingEndTs = sp.getLong("pending_end_ts", 0L);
 
   java.util.List<ChargeTracker.Session> queue = PendingQueue.parse(sp.getString(KEY_PENDING_QUEUE, ""));
+  // Merge any in-memory sessions retained from a prior failed SharedPreferences.commit().
+  for (ChargeTracker.Session mem : volatileUnsaved) {
+   queue = PendingQueue.enqueue(queue, mem);
+  }
 
   // Migrate legacy single-slot pending_end_ts (from Phase 1 commit 2bcbc6c) into the durable queue.
   if (active && legacyPendingEndTs > 0L) {
    ChargeTracker.Session legacySession = buildActiveSession(sp, legacyPendingEndTs);
    if (legacySession != null) {
-    queue = PendingQueue.enqueue(queue, legacySession);
+    EnqueueOutcome mig = enqueueDurable(queue, legacySession, qStore, ses -> Store.get(c).insertCharge(ses));
+    queue = mig.queue;
+    if (mig.durableInPrefs) {
+     active = false;
+     syncVolatileRecovery(queue);
+    } else if (mig.persistedDirectly) {
+     active = false;
+     android.util.Log.w("PulseK", "ChargeRecorder legacy migration prefs commit failed; session persisted directly to SQLite");
+    } else {
+     syncVolatileRecovery(queue);
+     android.util.Log.w("PulseK", "ChargeRecorder legacy migration failed on both prefs commit and SQLite; retaining in memory & active slot");
+    }
+   } else {
+    if (qStore.commitClearActive()) {
+     active = false;
+    } else {
+     android.util.Log.w("PulseK", "ChargeRecorder failed to clear invalid legacy active slot");
+    }
    }
-   SharedPreferences.Editor mig = clearActiveKeys(sp.edit());
-   writeQueue(mig, queue).commit();
-   active = false;
   }
 
   // Always retry previously unsaved pending sessions without affecting the active session.
-  queue = drainPersistedQueue(c, sp, queue);
+  queue = drainPersistedQueue(c, qStore, queue);
 
   if (charging) {
    int ma = s.currentMaAbs();
@@ -235,7 +366,9 @@ class ChargeRecorder {
      .putInt("cnt_ma", ma > 0 ? 1 : 0)
      .putInt("max_ma", ma > 0 ? ma : -1);
     if (Double.isFinite(s.tempC)) e.putFloat("peak_temp", (float) s.tempC);
-    e.apply();
+    if (!e.commit()) {
+     android.util.Log.w("PulseK", "ChargeRecorder failed to commit start of new active charging session");
+    }
    } else {
     float oldPeak = sp.getFloat("peak_temp", Float.NaN);
     double peak = Double.isFinite(s.tempC)
@@ -263,15 +396,26 @@ class ChargeRecorder {
    }
   } else if (active) {
    ChargeTracker.Session completed = buildActiveSession(sp, now);
-   SharedPreferences.Editor e = clearActiveKeys(sp.edit());
-   if (completed != null) {
-    queue = PendingQueue.enqueue(queue, completed);
-    writeQueue(e, queue);
+   if (completed == null) {
+    if (!qStore.commitClearActive()) {
+     android.util.Log.w("PulseK", "ChargeRecorder failed to commit clear for short/invalid charging session");
+    }
+    return;
    }
-   // Commit durable enqueue + active reset atomically BEFORE touching SQLite so
-   // process death at any point preserves the completed session without duplication.
-   e.commit();
-   drainPersistedQueue(c, sp, queue);
+   EnqueueOutcome enq = enqueueDurable(queue, completed, qStore, ses -> Store.get(c).insertCharge(ses));
+   queue = enq.queue;
+   if (enq.durableInPrefs) {
+    syncVolatileRecovery(queue);
+    drainPersistedQueue(c, qStore, queue);
+   } else if (enq.persistedDirectly) {
+    syncVolatileRecovery(queue);
+    android.util.Log.w("PulseK", "ChargeRecorder prefs commit failed on unplug; persisted session directly to SQLite");
+   } else {
+    syncVolatileRecovery(queue);
+    if (!sp.edit().putLong("pending_end_ts", completed.endTs).commit()) {
+     android.util.Log.w("PulseK", "ChargeRecorder failed to commit pending_end_ts after prefs+SQLite failure; session retained in memory");
+    }
+   }
   }
  }
 }

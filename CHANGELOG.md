@@ -27,6 +27,12 @@
 - **Staged report cache & ZIP privacy ([`Main.java`](Main.java), [`DiagnosticZipExporter.java`](DiagnosticZipExporter.java)):** Added `Main.ReportCache` with unique rolling request codes (`1200..1299`), off-UI-thread atomic staging, explicit 4 MB oversize rejection (no silent 2 MB truncation), streaming export with immediate deletion on success/cancel/expiry/failure, 10-minute staleness rejection, and abandoned cache sweep on startup. Added `isPrivacyEntryAllowed()` runtime enforcement across every ZIP entry plus pure-Java redaction builders for `apps`, `wakelocks`, `network` (strips RSSI/signal level), and `optimizer_actions`.
 - **Android-helper test infrastructure ([`test_android/Phase1AndroidTest.java`](test_android/Phase1AndroidTest.java), [`test_android.sh`](test_android.sh), [`docs/TESTING.md`](docs/TESTING.md)):** Committed reproducible JVM regression suite compiled against `out/classes` + `android.jar` covering all Phase 1 & 1.1 fixes, and added **Android API 37** to the compatibility validation plan.
 
+### Phase 1.2 — Correctness Patch (`fix/phase1-stability`, PR #1)
+
+- **Decoupled optimization execution ([`Main.java`](Main.java)):** Split `Main.OptimizationCoordinator` out of `Main.RenderCoordinator` so UI navigation and render staleness never cancel explicit optimization requests. Pending force/auto flags are consumed only at actual worker execution start (`claimNextRun()`), `lastAutoRunMs` updates only after execution succeeds (`markExecuted()`), and concurrent requests coalesce safely into a single serialized follow-up pass applying the latest config.
+- **Checked `SharedPreferences.commit()` durability ([`ChargeRecorder.java`](ChargeRecorder.java)):** Added failure-injectable `QueueStateStore`, `enqueueDurable()`, `drainDurable()`, and `volatileUnsaved` in-memory recovery buffer. Every `commit()` return value (migration, queue ack, active start, invalid clear, unplug enqueue, fallback `pending_end_ts`) is explicitly checked; failed prefs commits fall back to direct idempotent SQLite persistence and retain sessions in memory if both fail.
+- **Regression tests ([`test_android/Phase1AndroidTest.java`](test_android/Phase1AndroidTest.java)):** Added reproduction tests for rapid navigation during sampling/optimization, throttle/coalescing invariants, and `SharedPreferences.commit()` / SQLite failure-injection tests.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.
