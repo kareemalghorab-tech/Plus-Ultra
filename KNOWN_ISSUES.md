@@ -1,8 +1,8 @@
 # Known Issues & Technical Limitations — Plus Ultra
 
 > **Audited revision:** `main` @ `249962d` (Plus Ultra `3.2`, `versionCode 16`, `minSdkVersion 31`, `targetSdkVersion 35`).  
-> **Merged into `develop`:** PR #1 (`c082b16`, Phase 1 + 1.1 + 1.2) and PR #2 (`b5136f4`, Phase 2 + 2.1: `PERF-04` partial, `PERF-05`, `PERF-06` cache, `PERF-07` `Notifier`, `DEBT-04` `chatgpt_history` cap).  
-> **Pending PR #3 (`feat/phase3-adaptive-battery-ai` → `develop`):** Phase 3A + 3A.1 + 3A.2 fixes `BUG-10`, `BUG-11`, `BUG-20`, and `ML-06`, adds negative/`uXsY` UID guards, `fg:`/`bg:` mAh separation, `attributionScore`, monotonic `diff()` validation, duplicate-sample dedup / stale snapshot checks in `IntervalEngine`, centralized 3-grade [`EvidenceValidator.java`](EvidenceValidator.java) with charging/reset boundary isolation, strict `AdaptiveAi.evaluateVerified()`, and independent per-UID, per-metric validity tracking (`METRIC_MISSING`/`EXPLICIT_ZERO`/`VALID_POS`/`UNSUPPORTED`/`INVALID`/`RESET`) with `Report.allApps` explicit-zero diffing. Full AI audit in [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md). Stages 3B–3E await independent review.  
+> **Merged into `develop`:** PR #1 (`c082b16`, Phase 1–1.2), PR #2 (`b5136f4`, Phase 2–2.1), and PR #3 (`f529911`, Phase 3A–3A.2: `BUG-10`, `BUG-11`, `BUG-20`, `ML-06`, `EvidenceValidator`, per-UID per-metric validity).  
+> **Active PR branch (`feat/phase3b-personalized-learning` → `develop`):** Phase 3B fixes `ML-01`, `ML-04`, `ML-05`, `ML-08`, and `PERF-06` (causal features, `O(T)` chronological walk-forward comparison with baseline fallback, real interval counts, calibrated `BatteryBudget` probabilities, normalized kNN distances, [`ForecastEngine.java`](ForecastEngine.java) horizon forecasts + pre-outcome `ErrorLog`, versioned persistence with corruption recovery). Wakelock-only attribution (`0.35`) is documented for Phase 3D review without lowering `MIN_AUTO_ATTRIBUTION` (`0.60`). See [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md). Stages 3C–3E await review.  
 > Issue IDs are stable references for [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) and PRs into `develop`.
 
 ---

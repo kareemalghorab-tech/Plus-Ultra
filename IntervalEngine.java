@@ -210,6 +210,9 @@ class IntervalEngine {
   final double avgMahHr;
   final double stepUncertaintyPctHr; // +/- uncertainty from 1% rounding
   final String confidence; // "high", "medium", "low", "insufficient"
+  final int screenOnSamples;  // -1 if legacy caller did not supply real count
+  final int screenOffSamples; // -1 if legacy caller did not supply real count
+  final int networkSamples;   // -1 if legacy caller did not supply real count
 
   Summary(int totalSamples, int totalMin, double allRate,
           double screenOnRate, int screenOnMin,
@@ -219,6 +222,20 @@ class IntervalEngine {
           double cellRate, int cellMin,
           double overnightRate, int overnightSamples,
           double avgMahHr, double stepUncertaintyPctHr, String confidence) {
+   this(totalSamples, totalMin, allRate, screenOnRate, screenOnMin, screenOffRate, screenOffMin,
+    mixedRate, mixedMin, wifiRate, wifiMin, cellRate, cellMin, overnightRate, overnightSamples,
+    avgMahHr, stepUncertaintyPctHr, confidence, -1, -1, -1);
+  }
+
+  Summary(int totalSamples, int totalMin, double allRate,
+          double screenOnRate, int screenOnMin,
+          double screenOffRate, int screenOffMin,
+          double mixedRate, int mixedMin,
+          double wifiRate, int wifiMin,
+          double cellRate, int cellMin,
+          double overnightRate, int overnightSamples,
+          double avgMahHr, double stepUncertaintyPctHr, String confidence,
+          int screenOnSamples, int screenOffSamples, int networkSamples) {
    this.totalSamples = totalSamples;
    this.totalMin = totalMin;
    this.allRate = allRate;
@@ -237,6 +254,9 @@ class IntervalEngine {
    this.avgMahHr = avgMahHr;
    this.stepUncertaintyPctHr = stepUncertaintyPctHr;
    this.confidence = confidence;
+   this.screenOnSamples = screenOnSamples;
+   this.screenOffSamples = screenOffSamples;
+   this.networkSamples = networkSamples;
   }
  }
 
@@ -248,6 +268,7 @@ class IntervalEngine {
   double allW = 0, onW = 0, offW = 0, mixW = 0, wifiW = 0, cellW = 0, nightW = 0, mahSum = 0;
   int allM = 0, onM = 0, offM = 0, mixM = 0, wifiM = 0, cellM = 0, nightM = 0;
   int cnt = 0, nightCnt = 0, mahCnt = 0;
+  int onCnt = 0, offCnt = 0, netCnt = 0;
   HashSet<String> seen = new HashSet<>();
   if (rows != null) {
    for (Model.Point p : rows) {
@@ -265,12 +286,12 @@ class IntervalEngine {
     if (p.mixedFlag == 1 || (p.screenOnFrac >= 0 && p.screenOnFrac > 0.20 && p.screenOnFrac < 0.80)) {
      mixW += p.rate * m; mixM += m;
     } else if (p.screenOnFrac >= 0.80 || (p.screenOnFrac < 0 && p.screenOn == 1)) {
-     onW += p.rate * m; onM += m;
+     onW += p.rate * m; onM += m; onCnt++;
     } else if (p.screenOnFrac >= 0 && p.screenOnFrac <= 0.20 || (p.screenOnFrac < 0 && p.screenOn == 0)) {
-     offW += p.rate * m; offM += m;
+     offW += p.rate * m; offM += m; offCnt++;
     }
-    if (p.netType == 1) { wifiW += p.rate * m; wifiM += m; }
-    else if (p.netType == 2) { cellW += p.rate * m; cellM += m; }
+    if (p.netType == 1) { wifiW += p.rate * m; wifiM += m; netCnt++; }
+    else if (p.netType == 2) { cellW += p.rate * m; cellM += m; netCnt++; }
     boolean overnightScreenOff = p.screenOnFrac >= 0 ? p.screenOnFrac <= 0.15 : p.screenOn == 0;
     if (p.hour >= 0 && p.hour <= 6 && overnightScreenOff) {
      nightW += p.rate * m; nightM += m; nightCnt++;
@@ -295,7 +316,8 @@ class IntervalEngine {
    cellM > 0 ? cellW / cellM : -1, cellM,
    nightM > 0 ? nightW / nightM : -1, nightCnt,
    mahCnt > 0 ? mahSum / mahCnt : -1,
-   unc, conf
+   unc, conf,
+   onCnt, offCnt, netCnt
   );
  }
 

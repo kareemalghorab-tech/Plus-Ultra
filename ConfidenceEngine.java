@@ -56,9 +56,19 @@ class ConfidenceEngine {
  static Matrix evaluate(IntervalEngine.Summary sum, BatteryStatsParser.Report bs,
                         int validChargeSessions, int mlTests, int completedExps,
                         int savingsMinSamples) {
+  return evaluateWithForecast(sum, bs, validChargeSessions, mlTests, completedExps, savingsMinSamples, -1.0, 0);
+ }
+
+ static Matrix evaluateWithForecast(IntervalEngine.Summary sum, BatteryStatsParser.Report bs,
+                                    int validChargeSessions, int mlTests, int completedExps,
+                                    int savingsMinSamples, double forecastCoveragePct, int liveEvalCount) {
+  int onSamples = sum.screenOnSamples >= 0 ? sum.screenOnSamples : countApprox(sum.screenOnMin);
+  int offSamples = sum.screenOffSamples >= 0 ? sum.screenOffSamples : countApprox(sum.screenOffMin);
+  int netSamples = sum.networkSamples >= 0 ? sum.networkSamples : countApprox(sum.wifiMin + sum.cellMin);
+
   Score ov = scoreByDuration(sum.totalSamples, sum.totalMin, 4, 180, 12, 480, 30, 1200, Lang.pick("Overall drain","الاستهلاك العام"));
-  Score on = scoreByDuration(countApprox(sum.screenOnMin), sum.screenOnMin, 2, 60, 5, 180, 12, 420, Lang.pick("Screen on","شاشة مفتوحة"));
-  Score off = scoreByDuration(countApprox(sum.screenOffMin), sum.screenOffMin, 2, 120, 6, 360, 15, 720, Lang.pick("Screen off","شاشة مغلقة"));
+  Score on = scoreByDuration(onSamples, sum.screenOnMin, 2, 60, 5, 180, 12, 420, Lang.pick("Screen on","شاشة مفتوحة"));
+  Score off = scoreByDuration(offSamples, sum.screenOffMin, 2, 120, 6, 360, 15, 720, Lang.pick("Screen off","شاشة مغلقة"));
 
   int sharedCnt = 0;
   int zeroCnt = 0;
@@ -74,7 +84,7 @@ class ConfidenceEngine {
      ? new Score(LOW, 35, Lang.pick("Shared UID groups or unavailable/zero values detected.","توجد مجموعات UID مشتركة أو قيم غير متاحة/صفرية."))
      : new Score(MODERATE, 72, Lang.pick("UID attribution is relatively clear (estimated values, not direct per-app measurements).","توزيع UID واضح نسبيًا (قيم تقديرية وليست قياسًا مباشرًا لكل تطبيق).")));
 
-  Score net = scoreByDuration(countApprox(sum.wifiMin + sum.cellMin), sum.wifiMin + sum.cellMin, 2, 90, 6, 300, 15, 720, Lang.pick("Network","الشبكة"));
+  Score net = scoreByDuration(netSamples, sum.wifiMin + sum.cellMin, 2, 90, 6, 300, 15, 720, Lang.pick("Network","الشبكة"));
 
   Score cap = validChargeSessions >= 8 ? new Score(HIGH, 88, validChargeSessions + Lang.pick(" valid charge sessions."," جلسات شحن صالحة."))
    : (validChargeSessions >= 4 ? new Score(MODERATE, 64, Lang.pick("Need ","نحتاج ") + (8 - validChargeSessions) + Lang.pick(" more charge sessions for high confidence."," جلسات شحن إضافية لثقة عالية."))
@@ -91,8 +101,13 @@ class ConfidenceEngine {
    : (savingsMinSamples >= 4 ? new Score(LOW, 32, Lang.pick("Small sample — estimate is preliminary only.","عينة صغيرة — التقدير مبدئي فقط."))
    : new Score(INSUFFICIENT, 5, Lang.pick("Need ≥4 samples before and 4 after optimization.","تحتاج ≥4 عينات قبل التحسين و4 بعده."))));
 
-  Score ml = mlTests >= 25 ? new Score(HIGH, 82, mlTests + Lang.pick(" time-series validation tests."," اختبار تحقق زمني."))
-   : (mlTests >= 12 ? new Score(MODERATE, 60, mlTests + Lang.pick(" validation tests."," اختبار تحقق."))
+  String covNote = (forecastCoveragePct >= 0 && liveEvalCount >= 5)
+   ? String.format(Locale.US, Lang.pick(" (%.0f%% 80%%-band coverage, %d live)"," (تغطية %.0f%%، %d حي)"), forecastCoveragePct, liveEvalCount)
+   : "";
+  boolean wellCalibrated = forecastCoveragePct < 0 || liveEvalCount < 5 || (forecastCoveragePct >= 65.0 && forecastCoveragePct <= 95.0);
+  Score ml = (mlTests >= 25 && wellCalibrated)
+   ? new Score(HIGH, 82, mlTests + Lang.pick(" chronological walk-forward tests"," اختبار تحقق زمني") + covNote + ".")
+   : (mlTests >= 12 ? new Score(MODERATE, 60, mlTests + Lang.pick(" validation tests"," اختبار تحقق") + covNote + ".")
    : (mlTests >= 5 ? new Score(LOW, 30, Lang.pick("Limited training data.","بيانات تدريب محدودة."))
    : new Score(INSUFFICIENT, 5, Lang.pick("Need ≥12 sequential samples to run ML reliably.","تحتاج ≥12 عينة متتابعة لتشغيل ML بثقة."))));
 

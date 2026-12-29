@@ -64,13 +64,27 @@
 - **[`EvidenceValidator.java`](../EvidenceValidator.java)** & **[`AdaptiveAi.java`](../AdaptiveAi.java)**: Added `validateMetricForEvaluation()`, completely removed reliance on report-wide `hasWakelockSection` in `evaluateWithPerApp()`, required usable per-UID `wakelockState` and `alarmState` in `countAutoEligibleIdleCandidates()`, guarded `planWithHibernation()` against `INVALID`/`UNSUPPORTED`/`RESET` states, recorded the evaluated metric's actual `afterRate`, and added bilingual EN/AR rejection reasons (`missing/unsupported/invalid/reset` energy and wakelock data).
 - **[`Phase3A2Test.java`](../Phase3A2Test.java)**: Added 60 end-to-end parser-to-evaluation regression checks covering Reproductions A & B, missing ending wakelock/energy, explicit zero at both endpoints, positive-to-zero and worse deltas, `wakelockCount` rollback, truncated/checkin unsupported reports, shared UIDs, independent validity of energy vs wakelock, and recovery after complete measurements return.
 
+### Phase 3B — Personalized Incremental Learning & Calibrated Forecasting
+
+- **Fixes implemented:** `ML-01` (identical causal features via `LocalMl.causalFeatures()` / `Model.beforeInterval()` for both train and inference; `Main.sample()` no longer leaks end-of-interval `tempC` or `saver`), `ML-04` (real `screenOnSamples`, `screenOffSamples`, and `networkSamples` in `IntervalEngine.Summary` and `ConfidenceEngine`), `ML-05` (`BatteryBudget` replaces fixed `92/78/52/28/12` lookup with normal-CDF calibrated probabilities and 80% bands only when `tests >= 10` and `residualSigma >= 0`), `ML-08` (normalized `Model.Point.distance()` by active feature weight and corrected `backtestMae()` comment), and `PERF-06` (single-pass `O(T)` chronological walk-forward evaluator + `O(1)` `LocalMl.incrementalUpdate()`).
+- **Model comparison & fallback ([`LocalMl.java`](../LocalMl.java)):** Evaluates 4 simple baselines (`prev_rate`, `recent_mean`, `ema`, `hourly`) against 2 lightweight personalized models (`ml` causal linear SGD, `knn` normalized kNN) strictly chronologically with zero future-data leakage. Selects a personalized model only when `tests >= 10`, MAE strictly beats the best baseline, and RMSE stays within `<= 1.05x`; otherwise falls back to the best baseline. Persists versioned bounded state (`STATE_VERSION = 1`, `<= 4 KB`, ring buffers `MAX_RECENT = 12`, `MAX_RESIDUALS = 40`) with strict corruption recovery.
+- **Horizon forecasts & live error tracking ([`ForecastEngine.java`](../ForecastEngine.java), [`Main.java`](../Main.java)):** Forecasts remaining time (to reserve and 0%), +1h/+3h/+6h % (with 80% bounds when calibrated), user target hour %, bedtime %, remaining SOT, idle drain rate, circular-mean next charging opportunity (requires `>= 3` consistent sessions), and calibrated `BatteryBudget`. Stores forecasts *before* intervals start and scores outcomes *only* on compatible valid, non-charging, gap-free, non-clock-jumped intervals (`ErrorLog`, bounded to 60 entries, versioned + corruption recovery). Compact EN/AR RTL Analytics card displays active winner/fallback, MAE/RMSE/bias/coverage, horizon forecasts, and live recorded errors; loaded off the UI thread.
+- **Held-out synthetic benchmark (`Phase3BTest`, diurnal `n=100`, `tests=80`, JVM host):**
+  - Winner: `knn` (`fallback=false`), **80%-interval coverage:** `90.9%`
+  - **ML (causal linear):** MAE `0.81`, RMSE `1.03`, Bias `+0.05`
+  - **kNN (normalized):** MAE `0.44`
+  - **Baselines:** Hourly `0.89`, Prev-rate `1.22`, EMA `2.58`, Recent-mean `2.66`
+  - **CPU & memory:** `evaluateAll(200) = 11 ms`, `200 × incrementalUpdate = 0 ms`, `serializedState = 1029 bytes`.
+  - *Limitation:* Synthetic benchmarks confirm algorithmic correctness and cost bounds only; real-world prediction accuracy on Samsung SM-S741B (Android 17 / API 37) requires physical-device data. Gaussian `sqrt(h)` horizon scaling in `BatteryBudget` is an approximation and may underestimate non-stationary burst drain. `ML-10` (regional Fri/Sat weekend default) remains unchanged for a later stage.
+
+> **Note for Phase 3D (Wakelock-only Attribution = `0.35`):** Single-package apps with valid background wakelock evidence but missing per-UID mAh (`UNKNOWN`) intentionally retain `attributionScore = 0.35` (recommendation-grade). Do **not** lower `EvidenceValidator.MIN_AUTO_ATTRIBUTION` (`0.60`) to admit wakelock-only apps into autonomous restriction; evaluate explicit opt-in or corroborating multi-metric policy separately during Phase 3D design review.
+
 ---
 
 ## 3. Staged Roadmap & Remaining Work
 
-- **3B (next after 3A review):** Fix `ML-01` (train/eval feature alignment), `ML-04` (real interval counts), `ML-05` (calibrated budget intervals), `ML-08` (normalized kNN distance + comment accuracy), incremental/lightweight learning.
-- **3C:** Robust anomaly detection & personalized screen-off baselines (Wi-Fi vs cellular, signal, overnight vs day).
-- **3D:** Graduated L0–L3 app control with full policy sync (`BUG-12`), `ML-07` fix, expanded protection categories, and Level 2 vs Level 3 separation.
+- **3C (next after 3B review):** Robust anomaly detection & personalized screen-off baselines (Wi-Fi vs cellular, signal, overnight vs day).
+- **3D:** Graduated L0–L3 app control with full policy sync (`BUG-12`), `ML-07` fix, expanded protection categories, Level 2 vs Level 3 separation, and review of wakelock-only `0.35` recommendation-grade attribution (keeping `MIN_AUTO_ATTRIBUTION = 0.60`).
 - **3E:** Closed-loop `autopilot_actions` SQLite persistence, matched-window evaluation (`ML-02`), bilingual AI dashboard, undo & learning reset controls.
 
 ---

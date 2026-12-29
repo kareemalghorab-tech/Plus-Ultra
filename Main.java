@@ -275,15 +275,46 @@ public class Main extends Activity {
  private int selectedPeriodHrs = 24;
  private List<ChargeTracker.Session> renderCharges = Collections.emptyList();
  private LocalMl.ModelState renderMlState = new LocalMl.ModelState();
+ private ForecastEngine.ErrorLog renderForecastLog = new ForecastEngine.ErrorLog();
  private static volatile long cachedMlRev = -1L;
  private static volatile LocalMl.ModelState cachedMlState;
- private static synchronized LocalMl.ModelState getCachedMlState(Store store, List<Model.Point> rows) {
+ private static volatile ForecastEngine.ErrorLog cachedForecastLog;
+
+ private static synchronized LocalMl.ModelState getCachedMlState(Context c, Store store, List<Model.Point> rows) {
   long rev = store.sampleRevision();
   if (cachedMlState != null && cachedMlRev == rev) return cachedMlState;
+  SharedPreferences p = prefs(c);
+  if (cachedMlState == null) {
+   String raw = p.getString("local_ml_state", "");
+   if (raw != null && !raw.isEmpty()) {
+    LocalMl.ModelState restored = LocalMl.deserializeState(raw);
+    if (restored != null && restored.processedCount == rows.size()) {
+     cachedMlState = restored;
+     cachedMlRev = rev;
+     return restored;
+    }
+    if (restored == null) {
+     DiagLog.record(c, "ML", "ML_RECOVER", false, 0, "Corrupt local_ml_state rebuilt from SQLite history");
+    }
+   }
+  }
   LocalMl.ModelState st = LocalMl.evaluateAll(rows);
   cachedMlState = st;
   cachedMlRev = rev;
+  p.edit().putString("local_ml_state", LocalMl.serializeState(st)).apply();
   return st;
+ }
+
+ private static synchronized ForecastEngine.ErrorLog getForecastErrorLog(Context c) {
+  if (cachedForecastLog != null) return cachedForecastLog;
+  SharedPreferences p = prefs(c);
+  ForecastEngine.ErrorLog log = ForecastEngine.ErrorLog.deserialize(p.getString("forecast_history_state", ""));
+  if (log.recoveredFromCorrupt) {
+   DiagLog.record(c, "ML", "FC_RECOVER", false, 0, "Corrupt forecast_history_state reset cleanly");
+   p.edit().putString("forecast_history_state", log.serialize()).apply();
+  }
+  cachedForecastLog = log;
+  return log;
  }
  private static final long MIN_INTERVAL_MS = 1500000L; // 25 min
  private static final long MAX_INTERVAL_MS = 7200000L; // 2 hr
@@ -334,7 +365,7 @@ public class Main extends Activity {
   SharedPreferences.Editor e = p.edit();
   if (snap.isChargingOrFull() || snap.level < 0) {
    if (snap.isChargingOrFull()) Saver.invalidateDecisionEvidence("charging_started");
-   e.remove("level").remove("last").remove("predict").remove("counter").remove("minutes").apply();
+   e.remove("level").remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("counter").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
   }
@@ -345,7 +376,7 @@ public class Main extends Activity {
   if (chargeDetected) {
    ShizukuBridge.invalidateBatteryStats();
    Saver.invalidateDecisionEvidence("charge_burst");
-   saveBaseline(e, snap, now).remove("last").remove("predict").remove("minutes").apply();
+   saveBaseline(e, snap, now).remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
   }
@@ -389,7 +420,8 @@ public class Main extends Activity {
    int startHour = p.getInt("hour", Calendar.getInstance().get(Calendar.HOUR_OF_DAY));
    int startWeekend = p.getInt("weekend", Model.isWeekendDay(Calendar.getInstance().get(Calendar.DAY_OF_WEEK)));
    float startTempF = p.getFloat("temp", Float.NaN);
-   double startTemp = Float.isFinite(startTempF) ? startTempF : snap.tempC;
+   double startTemp = Float.isFinite(startTempF) ? startTempF : Double.NaN;
+   int startSaver = oldSaver >= 0 ? oldSaver : snap.saver;
    int startThermal = Math.max(p.getInt("thermal", -1), snap.thermalStatus);
    int durMin = (int) Math.max(1, Math.round(dt / 60000.0));
    int effScreen = ir.screenClass == IntervalEngine.CLASS_SCREEN_ON ? 1
@@ -400,27 +432,52 @@ public class Main extends Activity {
    if(!complete){effScreen=-1;mixed=1;}
 
    List<Model.Point> history = store.loadAll();
-   // Only score a forecast saved before the interval started.
-   double est=p.getLong("forecast_for_start",-1)==oldTime?p.getFloat("predict",-1):-1;
-   Model.Point record = new Model.Point(now, startHour, startWeekend, snap.saver, effScreen, startTemp, previous, rate, durMin, oldLevel, snap.level, est, ir.networkClass, startThermal, complete?ir.screenOnFraction:-1, snap.voltageMv, snap.chargeCounterUah, snap.wifiRssi, snap.cellSignalLevel, mixed, ir.mahPerHr);
+   // Only score a forecast saved strictly BEFORE the interval started.
+   long fcStart = p.getLong("forecast_for_start", -1L);
+   double est = fcStart == oldTime ? p.getFloat("predict", -1f) : -1.0;
+   double estSigma = fcStart == oldTime ? p.getFloat("predict_sigma", -1f) : -1.0;
+   String estModel = p.getString("forecast_model", "baseline");
+   if (fcStart == oldTime && est >= 0.0) {
+    ForecastEngine.PendingForecast pending = new ForecastEngine.PendingForecast(fcStart, oldLevel, est, estSigma, estModel);
+    ForecastEngine.ErrorLog fcLog = getForecastErrorLog(c);
+    if (fcLog.recordIfCompatible(pending, oldTime, now, ir, rate)) {
+     e.putString("forecast_history_state", fcLog.serialize());
+    }
+   }
+
+   Model.Point record = new Model.Point(now, startHour, startWeekend, startSaver, effScreen, startTemp, previous, rate, durMin, oldLevel, snap.level, est, ir.networkClass, startThermal, complete?ir.screenOnFraction:-1, snap.voltageMv, snap.chargeCounterUah, snap.wifiRssi, snap.cellSignalLevel, mixed, ir.mahPerHr);
    store.insert(record);
    PerfMonitor.recordSampleRecorded();
-   double forecast = -1;
+
    ArrayList<Model.Point> evalHistory = new ArrayList<>(history.size() + 1);
    evalHistory.addAll(history);
    evalHistory.add(record);
-   LocalMl.ModelState mlState = getCachedMlState(store, evalHistory);
-   Calendar cal = Calendar.getInstance();
-   Model.Point fq = new Model.Point(now, cal.get(11), Model.isWeekendDay(cal.get(7)), snap.saver, snap.screenOn, snap.tempC, rate, 0, 0, -1, -1, -1, snap.networkType, snap.thermalStatus);
-   if (!"baseline".equals(mlState.winner)) {
-    forecast = LocalMl.predictBest(evalHistory, fq, mlState);
-   } else if (Model.useKnn(Model.evaluate(evalHistory))) {
-    forecast = Model.estimate(evalHistory, fq);
+   LocalMl.ModelState mlState = getCachedMlState(c, store, history);
+   if (mlState.processedCount == history.size() && mlState.tests >= LocalMl.MIN_SELECTION_TESTS) {
+    LocalMl.incrementalUpdate(mlState, record);
+    cachedMlRev = store.sampleRevision();
+    e.putString("local_ml_state", LocalMl.serializeState(mlState));
+   } else {
+    mlState = LocalMl.evaluateAll(evalHistory);
+    cachedMlState = mlState;
+    cachedMlRev = store.sampleRevision();
+    e.putString("local_ml_state", LocalMl.serializeState(mlState));
    }
-   e.putLong("forecast_for_start",now).putFloat("evaluated_forecast",(float)est).putFloat("predict", (float) forecast).putFloat("last", (float) rate).putLong("minutes", durMin);
+
+   Calendar cal = Calendar.getInstance();
+   Model.Point fq = new Model.Point(now, cal.get(11), Model.isWeekendDay(cal.get(7)), snap.saver, -1, snap.tempC, rate, 0, 0, -1, -1, -1, -1, -1);
+   double forecast = LocalMl.predictBest(evalHistory, fq, mlState);
+   double nextSigma = (mlState.tests >= BatteryBudget.MIN_CALIBRATION_TESTS && mlState.residualSigma >= 0) ? mlState.residualSigma : -1.0;
+   e.putLong("forecast_for_start", now)
+    .putFloat("evaluated_forecast", (float) est)
+    .putFloat("predict", (float) forecast)
+    .putFloat("predict_sigma", (float) nextSigma)
+    .putString("forecast_model", mlState.winner)
+    .putFloat("last", (float) rate)
+    .putLong("minutes", durMin);
   } else {
    PerfMonitor.recordSampleSkipped();
-   e.remove("last").remove("predict").remove("minutes");
+   e.remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("minutes");
   }
   e.putLong("elapsed_ms", curElapsed);
   saveBaseline(e, snap, now).apply();
@@ -1398,21 +1455,26 @@ public class Main extends Activity {
     }
     if (!renderCoord.isLatest(gen)) return;
     LocalMl.ModelState mlState = null;
-    if (showDetail && tab == 3) {
+    ForecastEngine.ErrorLog fcLog = null;
+    if (showDetail && (tab == 0 || tab == 3)) {
      try {
-      mlState = getCachedMlState(store, rows);
+      mlState = getCachedMlState(Main.this, store, rows);
+      fcLog = getForecastErrorLog(Main.this);
      } catch (RuntimeException | LinkageError ex) {
       android.util.Log.w("PulseK", "Background LocalMl evaluation failed", ex);
       mlState = new LocalMl.ModelState();
+      fcLog = new ForecastEngine.ErrorLog();
      }
     }
     if (!renderCoord.isLatest(gen)) return;
     final LocalMl.ModelState finalMlState = mlState;
+    final ForecastEngine.ErrorLog finalFcLog = fcLog;
     runOnUiIfAlive(() -> {
      if (!renderCoord.isLatest(gen) || recovering || content == null) return;
      try {
       renderCharges = charges;
       renderMlState = finalMlState;
+      renderForecastLog = finalFcLog != null ? finalFcLog : new ForecastEngine.ErrorLog();
       syncBrightnessState();
       renderTabs();
       content.removeAllViews();
@@ -1574,8 +1636,10 @@ public class Main extends Activity {
    p.getInt("night_start_hour", 0), p.getInt("night_end_hour", 7));
   double ovExpRate = rows.size()>=4 ? Model.averageRate(rows,12) : -1;
   IntervalEngine.Summary ovS24 = IntervalEngine.summarize(rows, java.lang.System.currentTimeMillis() - 86400000L);
+  double ovSigma = (renderMlState != null && renderMlState.tests >= BatteryBudget.MIN_CALIBRATION_TESTS) ? renderMlState.residualSigma : -1.0;
+  int ovCalTests = renderMlState != null ? renderMlState.tests : 0;
   BatteryBudget.Forecast bf = BatteryBudget.calculate(snap.level, ovCal.get(Calendar.HOUR_OF_DAY), ovCal.get(Calendar.MINUTE),
-   p.getInt("budget_charge_hour", 22), p.getInt("budget_target_pct", 20), 15, ovExpRate, ovS24.screenOnRate);
+   p.getInt("budget_charge_hour", 22), p.getInt("budget_target_pct", 20), 15, ovExpRate, ovS24.screenOnRate, ovSigma, ovCalTests);
   LinearLayout ctxCard = card(content, CARD_BG, 13, 11, 10);
   ctxCard.addView(text(Lang.pick("Current context: ","السياق الآن: ") + ContextEngine.labelAr(ovCtx) + Lang.pick(" •  Battery budget","  •  ميزانية البطارية"), 13, MINT, true, Gravity.START));
   String bTxt = bf.summaryAr
@@ -2926,7 +2990,8 @@ public class Main extends Activity {
   IdleAnalyzer.IdleReport idRep = IdleAnalyzer.analyze(bs, wlRep.totalWakeups);
   ChargeTracker.HealthSummary chSumTmp = ChargeTracker.summarize(renderCharges);
   int mlTestsCount = renderMlState != null ? renderMlState.tests : 0;
-  ConfidenceEngine.Matrix cm = ConfidenceEngine.evaluate(pSum, bs, chSumTmp.validSessions, mlTestsCount, ExperimentStore.loadAll(this).size(), Math.min(rows.size() / 2, 10));
+  ForecastEngine.LiveStats fcLive = renderForecastLog != null ? renderForecastLog.stats() : new ForecastEngine.LiveStats(0, -1, -1, 0, 0, -1);
+  ConfidenceEngine.Matrix cm = ConfidenceEngine.evaluateWithForecast(pSum, bs, chSumTmp.validSessions, mlTestsCount, ExperimentStore.loadAll(this).size(), Math.min(rows.size() / 2, 10), fcLive.coverage80Pct, fcLive.calibratedCount);
   LinearLayout cfCard = card(content, CARD_BG, 14, 12, 10);
   cfCard.addView(text(Lang.pick("Confidence & data quality matrix (10 independent metrics)","مصفوفة الثقة وجودة البيانات (10 مؤشرات مستقلة)"), 14, TEAL, true, Gravity.START));
   String cfTxt = Lang.pick("• Overall drain: ","• الاستهلاك العام: ") + ConfidenceEngine.labelAr(cm.overallDrain.level) + " (" + cm.overallDrain.scorePct + "%)"
@@ -3066,23 +3131,38 @@ public class Main extends Activity {
   dashTv.setPadding(0, dp(5), 0, 0);
   dashCard.addView(dashTv);
 
-  // 1.75) Local ML Leaderboard & Best Settings per Time Slot
+  // 1.75) Local ML Leaderboard, Horizon Forecasts & Live Error Tracking (Phase 3B)
   LocalMl.ModelState mlSt = renderMlState != null ? renderMlState : new LocalMl.ModelState();
   LinearLayout mlCard = card(content, CARD_BG, 14, 12, 10);
-  mlCard.addView(text(Lang.pick("Local AI (Local ML)","الذكاء الاصطناعي المحلي (Local ML)"), 15, TEAL, true, Gravity.START));
+  mlCard.addView(text(Lang.pick("Local AI & Horizon Forecasts","الذكاء المحلي وتوقعات المدى"), 15, TEAL, true, Gravity.START));
   StringBuilder mlb = new StringBuilder();
   if (mlSt.tests > 0) {
-   String winAr = "ml".equals(mlSt.winner) ? Lang.pick("Linear model (Local ML) ✓","النموذج الخطي (Local ML) ✓") : ("knn".equals(mlSt.winner) ? Lang.pick("Nearest neighbors (kNN) ✓","الجيران الأقرب (kNN) ✓") : Lang.pick("Simple baseline","المرجع البسيط (Baseline)"));
-   mlb.append(Lang.pick("Most accurate now: ","الأدق حاليًا: ")).append(winAr).append(" (").append(mlSt.tests).append(Lang.pick(" tests)"," اختبار)"))
-      .append(String.format(Locale.US, "\n• Local ML MAE: %.2f  |  kNN MAE: %.2f  |  Baseline MAE: %.2f", mlSt.mae, mlSt.knnMae, mlSt.baseMae));
+   String winLbl = LocalMl.winnerLabel(mlSt.winner) + (mlSt.usingFallback ? Lang.pick(" (fallback)"," (مرجع احتياطي)") : " ✓");
+   mlb.append(Lang.pick("Active model: ","النموذج النشط: ")).append(winLbl).append(" (").append(mlSt.tests).append(Lang.pick(" walk-forward)"," تحقق زمني)"))
+      .append(String.format(Locale.US, "\n• MAE %.2f | RMSE %.2f | Bias %+.2f", mlSt.mae >= 0 ? (mlSt.usingFallback ? (mlSt.winner.equals("hourly") ? mlSt.hourlyMae : (mlSt.winner.equals("ema") ? mlSt.emaMae : (mlSt.winner.equals("recent_mean") ? mlSt.recentMeanMae : mlSt.baseMae))) : ("ml".equals(mlSt.winner) ? mlSt.mae : mlSt.knnMae)) : -1, mlSt.rmse, mlSt.bias));
+   if (mlSt.coveragePct >= 0) {
+    mlb.append(String.format(Locale.US, Lang.pick(" | 80%% cov %.0f%%"," | تغطية %.0f%%"), mlSt.coveragePct));
+   }
+   mlb.append(String.format(Locale.US, "\n• ML %.2f | kNN %.2f | Hr %.2f | EMA %.2f | Mean %.2f | Prev %.2f",
+    mlSt.mae, mlSt.knnMae, mlSt.hourlyMae, mlSt.emaMae, mlSt.recentMeanMae, mlSt.baseMae));
   } else {
-   mlb.append(Lang.pick("Waiting for ","بانتظار ")).append(Math.max(1, Model.MIN_SAMPLES + 2 - rows.size())).append(Lang.pick(" more samples to start comparing ML & kNN."," عينات إضافية لبدء مقارنة ML وkNN."));
+   mlb.append(Lang.pick("Insufficient data — need ","بيانات غير كافية — نحتاج ")).append(Math.max(1, Model.MIN_SAMPLES + 2 - rows.size())).append(Lang.pick(" more valid samples to compare models."," عينات صالحة إضافية لمقارنة النماذج."));
   }
+  Calendar fcCal = Calendar.getInstance();
+  Model.Point fcQuery = new Model.Point(anNow, fcCal.get(Calendar.HOUR_OF_DAY), Model.isWeekendDay(fcCal.get(Calendar.DAY_OF_WEEK)),
+   snap.saver, -1, snap.tempC, p.getFloat("last", -1f), 0, 0, -1, -1, -1, -1, -1);
+  double fcExpRate = rows.size() >= 4 ? LocalMl.predictBest(rows, fcQuery, mlSt) : -1;
+  ForecastEngine.HorizonForecast hf = ForecastEngine.buildHorizon(
+   snap.level, fcCal.get(Calendar.HOUR_OF_DAY), fcCal.get(Calendar.MINUTE),
+   p.getInt("budget_charge_hour", 22), p.getInt("budget_target_pct", 20), p.getInt("night_start_hour", 0), 15,
+   fcExpRate, pSum.screenOnRate, pSum.screenOffRate, mlSt, renderCharges
+  );
+  mlb.append("\n\n").append(ForecastEngine.compactSummary(hf, renderForecastLog));
   mlb.append(Lang.pick("\n\nBest setting by time of day:","\n\nأفضل إعداد حسب فترة اليوم:"));
   for (LocalMl.SlotSummary sl : LocalMl.bestByTimeSlot(rows)) {
    mlb.append("\n• ").append(sl.label).append(": ").append(sl.recommendation);
   }
-  TextView mlTv = text(mlb.toString(), 12, WHITE, false, Gravity.START);
+  TextView mlTv = text(mlb.toString(), 11, WHITE, false, Gravity.START);
   mlTv.setPadding(0, dp(5), 0, 0);
   mlCard.addView(mlTv);
 
