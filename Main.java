@@ -282,19 +282,21 @@ public class Main extends Activity {
 
  private static synchronized LocalMl.ModelState getCachedMlState(Context c, Store store, List<Model.Point> rows) {
   long rev = store.sampleRevision();
-  if (cachedMlState != null && cachedMlRev == rev) return cachedMlState;
+  if (cachedMlState != null && cachedMlRev == rev && cachedMlState.matchesHistory(rows)) return cachedMlState;
   SharedPreferences p = prefs(c);
   if (cachedMlState == null) {
    String raw = p.getString("local_ml_state", "");
    if (raw != null && !raw.isEmpty()) {
     LocalMl.ModelState restored = LocalMl.deserializeState(raw);
-    if (restored != null && restored.processedCount == rows.size()) {
+    if (restored != null && restored.matchesHistory(rows)) {
      cachedMlState = restored;
      cachedMlRev = rev;
      return restored;
     }
     if (restored == null) {
      DiagLog.record(c, "ML", "ML_RECOVER", false, 0, "Corrupt local_ml_state rebuilt from SQLite history");
+    } else {
+     DiagLog.record(c, "ML", "ML_REBUILD", true, 0, "History identity changed; rebuilt ML state");
     }
    }
   }
@@ -432,6 +434,9 @@ public class Main extends Activity {
    if(!complete){effScreen=-1;mixed=1;}
 
    List<Model.Point> history = store.loadAll();
+   // Obtain consistent pre-insert ML state BEFORE store.insert() bumps sampleRevision().
+   LocalMl.ModelState mlState = getCachedMlState(c, store, history);
+
    // Only score a forecast saved strictly BEFORE the interval started.
    long fcStart = p.getLong("forecast_for_start", -1L);
    double est = fcStart == oldTime ? p.getFloat("predict", -1f) : -1.0;
@@ -446,35 +451,42 @@ public class Main extends Activity {
    }
 
    Model.Point record = new Model.Point(now, startHour, startWeekend, startSaver, effScreen, startTemp, previous, rate, durMin, oldLevel, snap.level, est, ir.networkClass, startThermal, complete?ir.screenOnFraction:-1, snap.voltageMv, snap.chargeCounterUah, snap.wifiRssi, snap.cellSignalLevel, mixed, ir.mahPerHr);
-   store.insert(record);
-   PerfMonitor.recordSampleRecorded();
+   boolean inserted = store.insert(record);
+   if (inserted) {
+    PerfMonitor.recordSampleRecorded();
+    List<Model.Point> postHistory;
+    if (history.size() >= Store.MAX_ROWS) {
+     postHistory = store.loadAll(); // exact capped 2000-row table after prune
+    } else {
+     ArrayList<Model.Point> tmp = new ArrayList<>(history.size() + 1);
+     tmp.addAll(history);
+     tmp.add(record);
+     postHistory = tmp;
+    }
+    double preIssuedForScore = (fcStart == oldTime && est >= 0.0) ? est : -1.0;
+    LocalMl.ModelState updatedState = LocalMl.advanceWithHistory(mlState, history, record, postHistory, preIssuedForScore);
+    synchronized (Main.class) {
+     cachedMlState = updatedState;
+     cachedMlRev = store.sampleRevision(); // exact post-insert revision
+    }
+    e.putString("local_ml_state", LocalMl.serializeState(updatedState));
 
-   ArrayList<Model.Point> evalHistory = new ArrayList<>(history.size() + 1);
-   evalHistory.addAll(history);
-   evalHistory.add(record);
-   LocalMl.ModelState mlState = getCachedMlState(c, store, history);
-   if (mlState.processedCount == history.size() && mlState.tests >= LocalMl.MIN_SELECTION_TESTS) {
-    LocalMl.incrementalUpdate(mlState, record);
-    cachedMlRev = store.sampleRevision();
-    e.putString("local_ml_state", LocalMl.serializeState(mlState));
+    Calendar cal = Calendar.getInstance();
+    Model.Point fq = new Model.Point(now, cal.get(11), Model.isWeekendDay(cal.get(7)), snap.saver, -1, snap.tempC, rate, 0, 0, -1, -1, -1, -1, -1);
+    double forecast = LocalMl.predictBest(postHistory, fq, updatedState);
+    double nextSigma = (updatedState.tests >= BatteryBudget.MIN_CALIBRATION_TESTS && updatedState.residualSigma >= 0) ? updatedState.residualSigma : -1.0;
+    e.putLong("forecast_for_start", now)
+     .putFloat("evaluated_forecast", (float) est)
+     .putFloat("predict", (float) forecast)
+     .putFloat("predict_sigma", (float) nextSigma)
+     .putString("forecast_model", updatedState.winner)
+     .putFloat("last", (float) rate)
+     .putLong("minutes", durMin);
    } else {
-    mlState = LocalMl.evaluateAll(evalHistory);
-    cachedMlState = mlState;
-    cachedMlRev = store.sampleRevision();
-    e.putString("local_ml_state", LocalMl.serializeState(mlState));
+    DiagLog.record(c, "DB", "SAMPLE_INSERT", false, -1, "SQLite insert returned -1; ML state not advanced");
+    PerfMonitor.recordSampleSkipped();
+    e.remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("minutes");
    }
-
-   Calendar cal = Calendar.getInstance();
-   Model.Point fq = new Model.Point(now, cal.get(11), Model.isWeekendDay(cal.get(7)), snap.saver, -1, snap.tempC, rate, 0, 0, -1, -1, -1, -1, -1);
-   double forecast = LocalMl.predictBest(evalHistory, fq, mlState);
-   double nextSigma = (mlState.tests >= BatteryBudget.MIN_CALIBRATION_TESTS && mlState.residualSigma >= 0) ? mlState.residualSigma : -1.0;
-   e.putLong("forecast_for_start", now)
-    .putFloat("evaluated_forecast", (float) est)
-    .putFloat("predict", (float) forecast)
-    .putFloat("predict_sigma", (float) nextSigma)
-    .putString("forecast_model", mlState.winner)
-    .putFloat("last", (float) rate)
-    .putLong("minutes", durMin);
   } else {
    PerfMonitor.recordSampleSkipped();
    e.remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("minutes");
@@ -3136,12 +3148,25 @@ public class Main extends Activity {
   LinearLayout mlCard = card(content, CARD_BG, 14, 12, 10);
   mlCard.addView(text(Lang.pick("Local AI & Horizon Forecasts","الذكاء المحلي وتوقعات المدى"), 15, TEAL, true, Gravity.START));
   StringBuilder mlb = new StringBuilder();
-  if (mlSt.tests > 0) {
+  if (mlSt.offlineTests > 0 || mlSt.liveCount > 0) {
    String winLbl = LocalMl.winnerLabel(mlSt.winner) + (mlSt.usingFallback ? Lang.pick(" (fallback)"," (مرجع احتياطي)") : " ✓");
-   mlb.append(Lang.pick("Active model: ","النموذج النشط: ")).append(winLbl).append(" (").append(mlSt.tests).append(Lang.pick(" walk-forward)"," تحقق زمني)"))
-      .append(String.format(Locale.US, "\n• MAE %.2f | RMSE %.2f | Bias %+.2f", mlSt.mae >= 0 ? (mlSt.usingFallback ? (mlSt.winner.equals("hourly") ? mlSt.hourlyMae : (mlSt.winner.equals("ema") ? mlSt.emaMae : (mlSt.winner.equals("recent_mean") ? mlSt.recentMeanMae : mlSt.baseMae))) : ("ml".equals(mlSt.winner) ? mlSt.mae : mlSt.knnMae)) : -1, mlSt.rmse, mlSt.bias));
-   if (mlSt.coveragePct >= 0) {
-    mlb.append(String.format(Locale.US, Lang.pick(" | 80%% cov %.0f%%"," | تغطية %.0f%%"), mlSt.coveragePct));
+   mlb.append(Lang.pick("Active model: ","النموذج النشط: ")).append(winLbl)
+      .append(String.format(Locale.US, Lang.pick(" [recalibs: %d]"," [إعادة معايرة: %d]"), mlSt.fullEvalCount));
+   if (mlSt.offlineTests > 0) {
+    mlb.append(String.format(Locale.US,
+     Lang.pick("\n• Offline (%d): MAE %.2f | RMSE %.2f | σ %.2f","\n• بدون اتصال (%d): MAE %.2f | RMSE %.2f | σ %.2f"),
+     mlSt.offlineTests, mlSt.offlineMae, mlSt.offlineRmse, mlSt.offlineSigma));
+    if (mlSt.offlineCoveragePct >= 0) {
+     mlb.append(String.format(Locale.US, Lang.pick(" | cov %.0f%%"," | تغطية %.0f%%"), mlSt.offlineCoveragePct));
+    }
+   }
+   if (mlSt.liveCount > 0) {
+    mlb.append(String.format(Locale.US,
+     Lang.pick("\n• Live incr. (%d): MAE %.2f | σ %.2f | Bias %+.2f","\n• حي تدريجي (%d): MAE %.2f | σ %.2f | انحياز %+.2f"),
+     mlSt.liveCount, mlSt.liveMae, mlSt.liveSigma, mlSt.liveBias));
+    if (mlSt.liveCoveragePct >= 0) {
+     mlb.append(String.format(Locale.US, Lang.pick(" | cov %.0f%%"," | تغطية %.0f%%"), mlSt.liveCoveragePct));
+    }
    }
    mlb.append(String.format(Locale.US, "\n• ML %.2f | kNN %.2f | Hr %.2f | EMA %.2f | Mean %.2f | Prev %.2f",
     mlSt.mae, mlSt.knnMae, mlSt.hourlyMae, mlSt.emaMae, mlSt.recentMeanMae, mlSt.baseMae));

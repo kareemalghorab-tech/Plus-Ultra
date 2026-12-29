@@ -75,6 +75,12 @@
 - **Horizon forecasts, live error log & compact UI ([`ForecastEngine.java`](ForecastEngine.java), [`Main.java`](Main.java)):** Added remaining time, +1h/+3h/+6h %, target/bedtime %, SOT, idle rate, learned circular-mean next-charge estimate, pre-outcome `PendingForecast` evaluation excluding charging/gaps/clock jumps/reboots, versioned `ErrorLog` persistence with corruption recovery, and compact EN/AR RTL Analytics card loaded off the UI thread.
 - **Tests & docs ([`Phase3BTest.java`](Phase3BTest.java), [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md)):** Added 65 deterministic EN/AR checks (leakage, drift, cold start, restart/corruption, exclusions, calibration, circular next charge, CPU/memory benchmarks) and documented wakelock-only `0.35` attribution for Phase 3D without lowering `MIN_AUTO_ATTRIBUTION` (`0.60`).
 
+### Phase 3B.1 — Live Calibration & Revision Ordering (`feat/phase3b-personalized-learning`, PR #4)
+
+- **Dynamic calibration & offline/live separation ([`LocalMl.java`](LocalMl.java)):** Bumped `STATE_VERSION = 2`; eliminated frozen `tests` / `residualSigma`; added `priorHistory` and `preIssuedPred` overloads to `incrementalUpdate()` with honest `knnFallbackCount`; added `advanceWithHistory()` with bounded periodic (`RECALIB_INTERVAL = 20`) and drift-triggered recalibration plus FNV-1a `historyIdentity`.
+- **Insert ordering & history checks ([`Store.java`](Store.java), [`Main.java`](Main.java)):** `Store.insert()` returns `boolean`; `Main.sample()` obtains pre-insert state before insert and publishes post-insert revision only on success (handling capped 2,000-row rollover); `getCachedMlState()` checks `matchesHistory()`; Analytics UI distinguishes offline vs live metrics.
+- **Tests ([`Phase3B1Test.java`](Phase3B1Test.java)):** Added reviewer 140-point reproduction, fallback, pre-issued scoring, drift recalibration, equal-count replacement, capped rollover, and bounded `fullEvalCount` tests.
+
 ## 3.2 · Build 16 · Plus Ultra preview
 
 - Added a five-tab dashboard, custom battery gauge, adaptive icon and navy theme.

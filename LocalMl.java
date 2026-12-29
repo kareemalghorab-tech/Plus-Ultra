@@ -13,8 +13,10 @@ import java.util.*;
  */
 class LocalMl {
  static final int DIM = 10;
- static final int STATE_VERSION = 1;
+ static final int STATE_VERSION = 2;
  static final int MIN_SELECTION_TESTS = 10;
+ static final int RECALIB_INTERVAL = 20;
+ static final int MIN_LIVE_SIGMA_SAMPLES = 8;
  static final int MAX_RECENT = 12;
  static final int MAX_RESIDUALS = 40;
  static final double EMA_ALPHA = 0.30;
@@ -33,10 +35,37 @@ class LocalMl {
   double emaMae = -1;
   double hourlyMae = -1;
 
-  double rmse = -1;             // winning model RMSE
-  double bias = 0.0;            // winning model mean(pred - actual)
-  double residualSigma = -1;    // empirical residual RMSE for prediction intervals
-  double coveragePct = -1;      // empirical 80% interval coverage %
+  double rmse = -1;             // effective RMSE (live once matured, else offline)
+  double bias = 0.0;            // effective bias mean(pred - actual)
+  double residualSigma = -1;    // effective sigma used by BatteryBudget & ForecastEngine
+  double coveragePct = -1;      // effective 80% interval coverage %
+
+  // Explicitly separated offline walk-forward metrics
+  int offlineTests = 0;
+  double offlineMae = -1;
+  double offlineRmse = -1;
+  double offlineBias = 0.0;
+  double offlineSigma = -1;
+  double offlineCoveragePct = -1;
+
+  // Explicitly separated live incremental metrics (updated on every incrementalUpdate)
+  int liveCount = 0;
+  int liveCovHits = 0;
+  int liveCovTotal = 0;
+  int knnFallbackCount = 0;
+  double liveMae = -1;
+  double liveRmse = -1;
+  double liveBias = 0.0;
+  double liveSigma = -1;
+  double liveCoveragePct = -1;
+
+  // Recalibration & history identity tracking
+  int samplesSinceRecalib = 0;
+  int fullEvalCount = 0;
+  long historySig = 0L;
+  int historySize = 0;
+  long firstHistoryTs = -1L;
+  long lastHistoryTs = -1L;
 
   double mlRmse = -1;
   double knnRmse = -1;
@@ -49,7 +78,7 @@ class LocalMl {
   double knnBias = 0.0;
   double prevRateBias = 0.0;
 
-  int tests = 0;
+  int tests = 0;                // offlineTests + liveCount (never frozen during incremental updates)
   String winner = "baseline";   // "ml", "knn", "hourly", "ema", "recent_mean", "baseline" (prev_rate)
   String bestBaseline = "prev_rate";
   boolean usingFallback = true;
@@ -73,6 +102,22 @@ class LocalMl {
    Arrays.fill(hourlyAvg, -1.0);
    weights[0] = 3.5;
    weights[9] = 0.4;
+  }
+
+  void recordHistoryIdentity(List<Model.Point> rows) {
+   long[] id = computeHistoryIdentity(rows);
+   this.historySize = (int) id[0];
+   this.firstHistoryTs = id[1];
+   this.lastHistoryTs = id[2];
+   this.historySig = id[3];
+  }
+
+  boolean matchesHistory(List<Model.Point> rows) {
+   long[] id = computeHistoryIdentity(rows);
+   return this.historySize == (int) id[0]
+    && this.firstHistoryTs == id[1]
+    && this.lastHistoryTs == id[2]
+    && this.historySig == id[3];
   }
 
   double recentMean() {
@@ -115,6 +160,21 @@ class LocalMl {
    for (int i = 0; i < residualCount; i++) s += residualBuf[i];
    return s / residualCount;
   }
+ }
+
+ /** Lightweight deterministic FNV-1a 64-bit fingerprint over exact ordered history. */
+ static long[] computeHistoryIdentity(List<Model.Point> rows) {
+  if (rows == null || rows.isEmpty()) return new long[]{0L, -1L, -1L, 0L};
+  long h = 0xcbf29ce484222325L;
+  long firstTs = rows.get(0) != null ? rows.get(0).timestamp : -1L;
+  long lastTs = rows.get(rows.size() - 1) != null ? rows.get(rows.size() - 1).timestamp : -1L;
+  for (Model.Point p : rows) {
+   long v = p == null ? 0xdeadbeefL : (p.timestamp ^ (p.hour * 31L) ^ (p.saver * 131L)
+    ^ (p.weekend * 997L) ^ (p.levelStart * 17L) ^ (p.levelEnd * 53L) ^ Math.round(p.rate * 1000.0));
+   h ^= v;
+   h *= 0x100000001b3L;
+  }
+  return new long[]{rows.size(), firstTs, lastTs, h};
  }
 
  static class Anomaly {
@@ -311,6 +371,8 @@ class LocalMl {
    st.winner = st.emaRate >= 0 ? "ema" : "baseline";
    st.bestBaseline = st.emaRate >= 0 ? "ema" : "prev_rate";
    st.usingFallback = true;
+   st.fullEvalCount = 1;
+   st.recordHistoryIdentity(rows);
    return st;
   }
 
@@ -352,6 +414,7 @@ class LocalMl {
    st.processedCount++;
   }
 
+  st.offlineTests = mMl.n;
   st.tests = mMl.n;
   if (mMl.n > 0) {
    st.mae = mMl.mae();
@@ -387,8 +450,8 @@ class LocalMl {
 
    // Personalized model wins ONLY when it strictly beats best simple baseline on MAE
    // without materially degrading RMSE (<= +5%).
-   boolean mlBeats = st.tests >= MIN_SELECTION_TESTS && st.mae < bestBMae && st.mlRmse <= bestBRmse * 1.05;
-   boolean knnBeats = st.tests >= MIN_SELECTION_TESTS && st.knnMae < bestBMae && st.knnRmse <= bestBRmse * 1.05;
+   boolean mlBeats = st.offlineTests >= MIN_SELECTION_TESTS && st.mae < bestBMae && st.mlRmse <= bestBRmse * 1.05;
+   boolean knnBeats = st.offlineTests >= MIN_SELECTION_TESTS && st.knnMae < bestBMae && st.knnRmse <= bestBRmse * 1.05;
 
    MetricAcc winAcc = bestBAcc;
    if (mlBeats && (!knnBeats || st.mae <= st.knnMae)) {
@@ -403,25 +466,103 @@ class LocalMl {
     st.winner = "prev_rate".equals(bestB) ? "baseline" : bestB;
     st.usingFallback = true;
    }
-   st.rmse = winAcc.rmse();
-   st.bias = winAcc.bias();
-   st.residualSigma = winAcc.rmse();
-   st.coveragePct = winAcc.coveragePct();
+   st.offlineMae = winAcc.mae();
+   st.offlineRmse = winAcc.rmse();
+   st.offlineBias = winAcc.bias();
+   st.offlineSigma = winAcc.rmse();
+   st.offlineCoveragePct = winAcc.coveragePct();
+
+   st.rmse = st.offlineRmse;
+   st.bias = st.offlineBias;
+   st.residualSigma = st.offlineSigma;
+   st.coveragePct = st.offlineCoveragePct;
   }
+  st.samplesSinceRecalib = 0;
+  st.fullEvalCount = 1;
+  st.recordHistoryIdentity(rows);
   return st;
  }
 
+ /** Returns true when bounded periodic recalibration or drift-triggered reselection is due. */
+ static boolean shouldRecalibrate(ModelState st) {
+  if (st == null) return false;
+  if (st.samplesSinceRecalib >= RECALIB_INTERVAL) return true;
+  return st.liveCount >= MIN_LIVE_SIGMA_SAMPLES
+   && st.samplesSinceRecalib >= MIN_LIVE_SIGMA_SAMPLES
+   && st.offlineSigma > 0.0
+   && st.liveSigma > st.offlineSigma * 1.5;
+ }
+
  /**
-  * Bounded O(1) incremental update on a single newly observed valid causal sample.
-  * Never retrains over history. Updates rolling error stats using the pre-update prediction.
+  * Bounded O(1) incremental update without history (if winner is knn, honestly records
+  * fallback count and scores the causal baseline prediction actually used).
   */
  static void incrementalUpdate(ModelState st, Model.Point p) {
+  incrementalUpdate(st, null, p, -1.0);
+ }
+
+ /**
+  * Incremental update with real prior history so kNN predicts accurately when it is the winner.
+  */
+ static void incrementalUpdate(ModelState st, List<Model.Point> priorHistory, Model.Point p) {
+  incrementalUpdate(st, priorHistory, p, -1.0);
+ }
+
+ /**
+  * Incremental update scoring the exact pre-issued causal forecast (when >= 0) or
+  * computing the causal prediction using priorHistory (including real kNN when winner="knn").
+  * Updates live metrics and effective residualSigma on every step so calibration never freezes.
+  */
+ static void incrementalUpdate(ModelState st, List<Model.Point> priorHistory, Model.Point p, double preIssuedPred) {
   if (st == null || p == null || !p.isValidSample()) return;
   if (p.timestamp > 0 && st.lastProcessedTs > 0 && p.timestamp <= st.lastProcessedTs) return; // skip duplicate/clock-reversed
-  double[] x = causalFeatures(p);
-  double pred = predictCausal(st, null, p);
-  if (pred >= 0) st.pushResidual(pred - p.rate);
 
+  double pred;
+  if (Double.isFinite(preIssuedPred) && preIssuedPred >= 0.0) {
+   pred = preIssuedPred;
+  } else {
+   if ("knn".equals(st.winner) && (priorHistory == null || priorHistory.isEmpty())) {
+    st.knnFallbackCount++;
+   }
+   pred = predictCausal(st, priorHistory, p);
+  }
+
+  if (Double.isFinite(pred) && pred >= 0.0) {
+   double err = pred - p.rate;
+   // Check coverage strictly against prior sigma BEFORE pushing the new residual.
+   if (Double.isFinite(st.residualSigma) && st.residualSigma >= 0.0) {
+    st.liveCovTotal++;
+    if (Math.abs(err) <= Z_80 * Math.max(0.25, st.residualSigma)) st.liveCovHits++;
+   }
+   st.pushResidual(err);
+   st.liveCount++;
+   st.samplesSinceRecalib++;
+   st.liveMae = st.rollingResidualMae();
+   st.liveRmse = st.rollingResidualRmse();
+   st.liveBias = st.rollingResidualBias();
+   st.liveSigma = st.liveRmse;
+   st.liveCoveragePct = st.liveCovTotal >= 5 ? (st.liveCovHits * 100.0) / st.liveCovTotal : -1.0;
+
+   // Keep effective tests & residualSigma live and drift-responsive (never frozen!).
+   st.tests = st.offlineTests + st.liveCount;
+   if (st.liveCount >= MIN_LIVE_SIGMA_SAMPLES && st.liveSigma >= 0.0) {
+    st.residualSigma = st.liveSigma;
+    st.rmse = st.liveRmse;
+    st.bias = st.liveBias;
+    if (st.liveCoveragePct >= 0.0) st.coveragePct = st.liveCoveragePct;
+   } else if (st.offlineSigma >= 0.0 && st.liveSigma >= 0.0 && st.tests > 0) {
+    st.residualSigma = (st.offlineTests * st.offlineSigma + st.liveCount * st.liveSigma) / st.tests;
+    st.rmse = (st.offlineTests * Math.max(0.0, st.offlineRmse) + st.liveCount * st.liveRmse) / st.tests;
+    st.bias = (st.offlineTests * st.offlineBias + st.liveCount * st.liveBias) / st.tests;
+   } else if (st.liveSigma >= 0.0) {
+    st.residualSigma = st.liveSigma;
+    st.rmse = st.liveRmse;
+    st.bias = st.liveBias;
+   }
+  }
+
+  // Strictly AFTER scoring, update causal SGD + baseline state.
+  double[] x = causalFeatures(p);
   double lr = 0.045 / (1.0 + st.processedCount * 0.008);
   sgdStep(st.weights, x, p.rate, lr, 0.01, 1.0);
   st.pushRecent(p.rate);
@@ -431,12 +572,55 @@ class LocalMl {
   st.processedCount++;
  }
 
+ /**
+  * Production incremental path: runs O(1) incrementalUpdate with real priorHistory,
+  * and triggers bounded periodic chronological recalibration & model reselection only when due.
+  * Keeps historyIdentity synchronized with postHistory (including capped 2000-row tables).
+  */
+ static ModelState advanceWithHistory(ModelState st, List<Model.Point> priorHistory,
+                                      Model.Point newPoint, List<Model.Point> postHistory,
+                                      double preIssuedPred) {
+  if (st == null) {
+   ModelState rebuilt = evaluateAll(postHistory);
+   return rebuilt;
+  }
+  incrementalUpdate(st, priorHistory, newPoint, preIssuedPred);
+  if (shouldRecalibrate(st) && postHistory != null && postHistory.size() >= Model.MIN_SAMPLES + 2) {
+   int prevFull = st.fullEvalCount;
+   int prevFb = st.knnFallbackCount;
+   int prevLiveCount = st.liveCount;
+   int prevLiveHits = st.liveCovHits;
+   int prevLiveTot = st.liveCovTotal;
+   double prevLiveMae = st.liveMae;
+   double prevLiveRmse = st.liveRmse;
+   double prevLiveBias = st.liveBias;
+   double prevLiveSigma = st.liveSigma;
+   double prevLiveCov = st.liveCoveragePct;
+   ModelState recalib = evaluateAll(postHistory);
+   recalib.fullEvalCount = prevFull + 1;
+   recalib.knnFallbackCount = prevFb;
+   // Preserve cumulative live tracking across recalibrations so UI distinguishes offline vs live honestly.
+   recalib.liveCount = prevLiveCount;
+   recalib.liveCovHits = prevLiveHits;
+   recalib.liveCovTotal = prevLiveTot;
+   recalib.liveMae = prevLiveMae;
+   recalib.liveRmse = prevLiveRmse;
+   recalib.liveBias = prevLiveBias;
+   recalib.liveSigma = prevLiveSigma;
+   recalib.liveCoveragePct = prevLiveCov;
+   recalib.samplesSinceRecalib = 0;
+   return recalib;
+  }
+  st.recordHistoryIdentity(postHistory);
+  return st;
+ }
+
  private static double predictCausal(ModelState st, List<Model.Point> rows, Model.Point query) {
   if (query == null) return st != null ? st.emaRate : -1.0;
   Model.Point blind = Model.beforeInterval(query);
   if (st != null) {
    if ("ml".equals(st.winner)) return dot(st.weights, features(blind));
-   if ("knn".equals(st.winner) && rows != null) {
+   if ("knn".equals(st.winner) && rows != null && !rows.isEmpty()) {
     double k = Model.estimate(rows, blind);
     if (k >= 0) return k;
    }
@@ -447,6 +631,8 @@ class LocalMl {
    }
    if ("ema".equals(st.winner) && st.emaRate >= 0) return st.emaRate;
    if ("recent_mean".equals(st.winner) && st.recentMean() >= 0) return st.recentMean();
+   // Honest causal fallback when knn was selected but caller had no history.
+   if ("knn".equals(st.winner) && st.emaRate >= 0) return st.emaRate;
   }
   if (blind.previous >= 0) return blind.previous;
   if (st != null && st.emaRate >= 0) return st.emaRate;
@@ -466,15 +652,36 @@ class LocalMl {
   return Lang.pick("Previous-rate baseline", "مرجع المعدل السابق");
  }
 
- /** Versioned, compact, pure-Java serialization for SharedPreferences persistence. */
+ /** Versioned, compact, pure-Java serialization for SharedPreferences persistence (v2). */
  static String serializeState(ModelState st) {
   if (st == null) return "";
-  StringBuilder sb = new StringBuilder(512);
+  StringBuilder sb = new StringBuilder(768);
   sb.append("v=").append(STATE_VERSION)
     .append(";win=").append(safeToken(st.winner))
     .append(";bb=").append(safeToken(st.bestBaseline))
     .append(";fb=").append(st.usingFallback ? 1 : 0)
     .append(";t=").append(st.tests)
+    .append(";ot=").append(st.offlineTests)
+    .append(";omae=").append(fmtNum(st.offlineMae))
+    .append(";ormse=").append(fmtNum(st.offlineRmse))
+    .append(";obias=").append(fmtNum(st.offlineBias))
+    .append(";osig=").append(fmtNum(st.offlineSigma))
+    .append(";ocov=").append(fmtNum(st.offlineCoveragePct))
+    .append(";lc=").append(st.liveCount)
+    .append(";lch=").append(st.liveCovHits)
+    .append(";lct=").append(st.liveCovTotal)
+    .append(";kfb=").append(st.knnFallbackCount)
+    .append(";lmae=").append(fmtNum(st.liveMae))
+    .append(";lrmse=").append(fmtNum(st.liveRmse))
+    .append(";lbias=").append(fmtNum(st.liveBias))
+    .append(";lsig=").append(fmtNum(st.liveSigma))
+    .append(";lcov=").append(fmtNum(st.liveCoveragePct))
+    .append(";ssr=").append(st.samplesSinceRecalib)
+    .append(";fec=").append(st.fullEvalCount)
+    .append(";hs=").append(st.historySig)
+    .append(";hsz=").append(st.historySize)
+    .append(";hf=").append(st.firstHistoryTs)
+    .append(";hl=").append(st.lastHistoryTs)
     .append(";lp=").append(st.lastProcessedTs)
     .append(";pc=").append(st.processedCount)
     .append(";ema=").append(fmtNum(st.emaRate))
@@ -517,7 +724,28 @@ class LocalMl {
    st.winner = kv.getOrDefault("win", "baseline");
    st.bestBaseline = kv.getOrDefault("bb", "prev_rate");
    st.usingFallback = "1".equals(kv.getOrDefault("fb", "1"));
-   st.tests = parseIntBounded(kv.get("t"), 0, 100000);
+   st.tests = parseIntBounded(kv.get("t"), 0, 1000000);
+   st.offlineTests = parseIntBounded(kv.get("ot"), 0, 1000000);
+   st.offlineMae = parseDoubleFinite(kv.get("omae"));
+   st.offlineRmse = parseDoubleFinite(kv.get("ormse"));
+   st.offlineBias = parseDoubleFinite(kv.get("obias"));
+   st.offlineSigma = parseDoubleFinite(kv.get("osig"));
+   st.offlineCoveragePct = parseDoubleFinite(kv.get("ocov"));
+   st.liveCount = parseIntBounded(kv.get("lc"), 0, 1000000);
+   st.liveCovHits = parseIntBounded(kv.get("lch"), 0, 1000000);
+   st.liveCovTotal = parseIntBounded(kv.get("lct"), 0, 1000000);
+   st.knnFallbackCount = parseIntBounded(kv.get("kfb"), 0, 1000000);
+   st.liveMae = parseDoubleFinite(kv.get("lmae"));
+   st.liveRmse = parseDoubleFinite(kv.get("lrmse"));
+   st.liveBias = parseDoubleFinite(kv.get("lbias"));
+   st.liveSigma = parseDoubleFinite(kv.get("lsig"));
+   st.liveCoveragePct = parseDoubleFinite(kv.get("lcov"));
+   st.samplesSinceRecalib = parseIntBounded(kv.get("ssr"), 0, 1000000);
+   st.fullEvalCount = parseIntBounded(kv.get("fec"), 0, 1000000);
+   st.historySig = Long.parseLong(kv.get("hs"));
+   st.historySize = parseIntBounded(kv.get("hsz"), 0, 1000000);
+   st.firstHistoryTs = Long.parseLong(kv.get("hf"));
+   st.lastHistoryTs = Long.parseLong(kv.get("hl"));
    st.lastProcessedTs = Long.parseLong(kv.get("lp"));
    st.processedCount = parseIntBounded(kv.get("pc"), 0, 1000000);
    st.emaRate = parseDoubleFinite(kv.get("ema"));
