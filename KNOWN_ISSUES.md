@@ -1,7 +1,7 @@
 # Known Issues & Technical Limitations — Plus Ultra
 
 > **Audited revision:** `main` @ `249962d` (Plus Ultra `3.2`, `versionCode 16`, `minSdkVersion 31`, `targetSdkVersion 35`).  
-> **Pending Phase 1 PR (`fix/phase1-stability` → `develop`):** Fixes implemented and JVM/build-verified for `BUG-01`–`BUG-06`, `BUG-18`, `PERF-01` (charge import batching), `PERF-02`, and `PERF-03`. Physical-device verification remains pending.  
+> **Pending PR #1 (`fix/phase1-stability` → `develop`):** Phase 1 + 1.1 fixes implemented and JVM/build-verified for `BUG-01`–`BUG-06` (including full ZIP entry privacy gate & network RSSI redaction), `BUG-18`, `PERF-01` (charge import batching), `PERF-02` (with `RenderCoordinator` coalescing, exception isolation, and navigation optimization throttling), `PERF-03`, durable `ChargeRecorder.PendingQueue` + idempotent SQLite **v8** (`idx_charges_span`), and `Main.ReportCache` (unique req IDs, streaming >2 MB export, cancel/abandon/stale cleanup). Physical-device validation across API 31–37 remains pending.  
 > Issue IDs are stable references for [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) and PRs into `develop`.
 
 ---

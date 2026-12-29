@@ -27,8 +27,177 @@ public class Main extends Activity {
  private static final int REQ_IMPORT_FULL_BACKUP = 106;
  private static final int REQ_EXPORT_DIAG_ZIP_PRIV = 107;
  private static final int REQ_EXPORT_DIAG_ZIP_FULL = 108;
- private static final String PENDING_REPORT_FILE = "pending_report.txt";
  private static final long CACHED_STATS_MAX_AGE_MS = 5 * 60 * 1000L;
+ private final RenderCoordinator renderCoord = new RenderCoordinator();
+ private int nextReportReqCode = ReportCache.REQ_BASE - 1;
+
+ /**
+  * Pure-Java render coalescing, staleness cancellation, and optimization
+  * throttling coordinator (unit-testable without Android).
+  */
+ static final class RenderCoordinator {
+  static final long AUTO_OPTIMIZE_MIN_INTERVAL_MS = 60_000L;
+  private final java.util.concurrent.atomic.AtomicInteger latestGen = new java.util.concurrent.atomic.AtomicInteger(0);
+  private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(false);
+  private final java.util.concurrent.atomic.AtomicBoolean dirty = new java.util.concurrent.atomic.AtomicBoolean(false);
+  private final java.util.concurrent.atomic.AtomicBoolean pendingForceOptimize = new java.util.concurrent.atomic.AtomicBoolean(false);
+  private volatile long lastAutoOptimizeMs = 0L;
+
+  int nextGen() { return latestGen.incrementAndGet(); }
+  int currentGen() { return latestGen.get(); }
+  boolean isLatest(int gen) { return gen == latestGen.get(); }
+
+  synchronized boolean shouldRunOptimize(boolean allowAutoOptimize, boolean forceOptimize, long nowMs) {
+   if (forceOptimize) {
+    lastAutoOptimizeMs = nowMs;
+    return true;
+   }
+   if (!allowAutoOptimize) return false;
+   if (lastAutoOptimizeMs <= 0L || (nowMs - lastAutoOptimizeMs) >= AUTO_OPTIMIZE_MIN_INTERVAL_MS) {
+    lastAutoOptimizeMs = nowMs;
+    return true;
+   }
+   return false;
+  }
+
+  boolean tryAcquireRun(boolean forceOptimize) {
+   if (forceOptimize) pendingForceOptimize.set(true);
+   if (running.compareAndSet(false, true)) {
+    dirty.set(false);
+    return true;
+   }
+   dirty.set(true);
+   return false;
+  }
+
+  boolean consumePendingForceOptimize() {
+   return pendingForceOptimize.getAndSet(false);
+  }
+
+  boolean finishRunAndShouldRerun() {
+   if (dirty.compareAndSet(true, false)) {
+    return true;
+   }
+   running.set(false);
+   if (dirty.compareAndSet(true, false) && running.compareAndSet(false, true)) {
+    return true;
+   }
+   return false;
+  }
+ }
+
+ /**
+  * Pure-Java staged report cache with unique request codes, atomic write,
+  * explicit oversize rejection (no silent truncation), streaming copy, expiry,
+  * and cleanup for cancelled/abandoned exports.
+  */
+ static final class ReportCache {
+  static final int REQ_BASE = 1200;
+  static final int REQ_MAX = 1299;
+  static final int MAX_REPORT_BYTES = 4 * 1024 * 1024;
+  static final long MAX_AGE_MS = 10 * 60 * 1000L;
+  static final String PREFIX = "pending_report_";
+  static final String SUFFIX = ".txt";
+
+  static boolean isReportRequest(int reqCode) {
+   return reqCode >= REQ_BASE && reqCode <= REQ_MAX;
+  }
+
+  static int allocateReqCode(int lastReq) {
+   if (lastReq < REQ_BASE || lastReq >= REQ_MAX) return REQ_BASE;
+   return lastReq + 1;
+  }
+
+  static File fileFor(File cacheDir, int reqCode) {
+   return new File(cacheDir, PREFIX + reqCode + SUFFIX);
+  }
+
+  static boolean isStale(File f, long nowMs) {
+   return f == null || !f.exists() || (nowMs - f.lastModified()) > MAX_AGE_MS;
+  }
+
+  static void stage(File target, String body) throws IOException {
+   if (target == null || body == null) throw new IOException("Empty report");
+   byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+   if (bytes.length > MAX_REPORT_BYTES) {
+    throw new IOException("Report exceeds 4 MB staging limit");
+   }
+   File parent = target.getParentFile();
+   if (parent != null && !parent.exists() && !parent.mkdirs()) {
+    throw new IOException("Cannot create cache directory");
+   }
+   File tmp = new File(parent, target.getName() + ".tmp");
+   try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp), 8192)) {
+    out.write(bytes);
+    out.flush();
+   } catch (IOException ex) {
+    deleteQuietly(tmp);
+    throw ex;
+   }
+   if (target.exists()) deleteQuietly(target);
+   if (!tmp.renameTo(target)) {
+    // Fallback copy if atomic rename fails across filesystem semantics
+    try (InputStream in = new FileInputStream(tmp);
+         OutputStream out = new BufferedOutputStream(new FileOutputStream(target), 8192)) {
+     byte[] buf = new byte[8192];
+     int n;
+     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+     out.flush();
+    } catch (IOException ex) {
+     deleteQuietly(target);
+     throw ex;
+    } finally {
+     deleteQuietly(tmp);
+    }
+   }
+  }
+
+  static long copyAndDelete(File target, OutputStream out, long nowMs) throws IOException {
+   if (out == null) {
+    deleteQuietly(target);
+    throw new IOException("null stream");
+   }
+   if (isStale(target, nowMs)) {
+    deleteQuietly(target);
+    throw new IOException("Staged report expired or missing");
+   }
+   long total = 0L;
+   try (InputStream in = new BufferedInputStream(new FileInputStream(target), 8192)) {
+    byte[] buf = new byte[8192];
+    int n;
+    while ((n = in.read(buf)) > 0) {
+     out.write(buf, 0, n);
+     total += n;
+    }
+    out.flush();
+   } finally {
+    deleteQuietly(target);
+   }
+   return total;
+  }
+
+  static int cleanupExpired(File cacheDir, long nowMs) {
+   if (cacheDir == null || !cacheDir.isDirectory()) return 0;
+   File[] files = cacheDir.listFiles();
+   if (files == null) return 0;
+   int removed = 0;
+   for (File f : files) {
+    String name = f.getName();
+    if (!name.startsWith(PREFIX)) continue;
+    if ((name.endsWith(SUFFIX) || name.endsWith(SUFFIX + ".tmp")) && (nowMs - f.lastModified()) > MAX_AGE_MS) {
+     if (f.delete()) removed++;
+    }
+   }
+   return removed;
+  }
+
+  static void deleteQuietly(File f) {
+   if (f != null && f.exists()) {
+    //noinspection ResultOfMethodCallIgnored
+    f.delete();
+   }
+  }
+ }
  private static final java.util.concurrent.ExecutorService BG_EXECUTOR =
   java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
    Thread t = new Thread(r, "PulseWorker");
@@ -318,36 +487,16 @@ public class Main extends Activity {
  private void runOnUiIfAlive(Runnable r) {
   runOnUiThread(() -> { if (isUiAlive()) r.run(); });
  }
- private File pendingReportFile() { return new File(getCacheDir(), PENDING_REPORT_FILE); }
- private boolean savePendingReport(String body) {
-  try (OutputStream out = new FileOutputStream(pendingReportFile())) {
-   out.write(body.getBytes(StandardCharsets.UTF_8));
-   return true;
-  } catch (IOException ex) {
-   android.util.Log.w("PulseK", "Failed to stage pending report", ex);
-   return false;
-  }
- }
- private String readAndClearPendingReport() {
-  File f = pendingReportFile();
-  if (!f.exists()) return null;
-  try (InputStream in = new FileInputStream(f)) {
-   ByteArrayOutputStream bos = new ByteArrayOutputStream();
-   byte[] buf = new byte[4096];
-   int n;
-   while ((n = in.read(buf)) > 0 && bos.size() < 2 * 1024 * 1024) bos.write(buf, 0, n);
-   return new String(bos.toByteArray(), StandardCharsets.UTF_8);
-  } catch (IOException ex) {
-   return null;
-  } finally {
-   //noinspection ResultOfMethodCallIgnored
-   f.delete();
-  }
- }
-
  public void onCreate(Bundle b) {
   super.onCreate(b);
-  if(b!=null){activeTab=b.getInt("tab",0);detail=b.getBoolean("detail",false);pending=b.getString("pending_vpn_pkg",null);}
+  if(b!=null){
+   activeTab=b.getInt("tab",0);
+   detail=b.getBoolean("detail",false);
+   pending=b.getString("pending_vpn_pkg",null);
+   nextReportReqCode=b.getInt("next_report_req",ReportCache.REQ_BASE-1);
+  }
+  final File cacheDir=getCacheDir();
+  BG_EXECUTOR.execute(()->ReportCache.cleanupExpired(cacheDir,java.lang.System.currentTimeMillis()));
   getWindow().getDecorView().setLayoutDirection(Lang.ar?View.LAYOUT_DIRECTION_RTL:View.LAYOUT_DIRECTION_LTR);
   p = prefs(this);
   installDiagnostics();
@@ -398,9 +547,14 @@ public class Main extends Activity {
   if(Saver.active(this))button(body,Lang.pick("Stop saving & restore display","إيقاف التوفير واسترجاع الشاشة"),WHITE,CARD_BG,BORDER,()->{
    final Context appCtx=getApplicationContext();
    BG_EXECUTOR.execute(()->{
-    Saver.run(appCtx,true);
-    boolean stillActive=Saver.active(appCtx);
-    runOnUiIfAlive(()->msg(stillActive?Lang.pick("Check Modify System Settings permission","راجع إذن تعديل الإعدادات"):Lang.pick("Saving stopped","تم إيقاف التوفير")));
+    try{
+     Saver.run(appCtx,true);
+     boolean stillActive=Saver.active(appCtx);
+     runOnUiIfAlive(()->msg(stillActive?Lang.pick("Check Modify System Settings permission","راجع إذن تعديل الإعدادات"):Lang.pick("Saving stopped","تم إيقاف التوفير")));
+    }catch(RuntimeException|LinkageError ex){
+     android.util.Log.w("PulseK","Recovery stop Saver failed",ex);
+     runOnUiIfAlive(()->msg(Lang.pick("Check Modify System Settings permission","راجع إذن تعديل الإعدادات")));
+    }
    });
   });
   if(LinkPause.active!=null)button(body,Lang.pick("Restore connectivity","استرجاع الاتصال"),WHITE,CARD_BG,BORDER,()->stopService(new Intent(this,LinkPause.class)));
@@ -460,7 +614,7 @@ public class Main extends Activity {
 
  protected void onResume() {
   super.onResume();
-  if(!recovering)content.post(()->{if(!isDestroyed()&&!isFinishing()&&!recovering)draw();});
+  if(!recovering)content.post(()->{if(isUiAlive()&&!recovering)draw(true,false);});
  }
 
  private void toggleLearning() {
@@ -553,19 +707,25 @@ public class Main extends Activity {
 
  protected void onActivityResult(int req, int res, Intent data) {
   if(req==904){if(res==RESULT_OK)content.post(this::beginPause);else pending=null;return;}
-  super.onActivityResult(req, res, data);
-  if (res != RESULT_OK || data == null || data.getData() == null) return;
-  final Uri uri = data.getData();
-  final Context appCtx = getApplicationContext();
-  if(req==981){
-   final String body = reportPayload != null ? reportPayload : readAndClearPendingReport();
-   reportPayload = null;
-   if(body==null){msg(Lang.pick("Regenerate report","أعد إنشاء التقرير"));return;}
+  if(ReportCache.isReportRequest(req)){
+   final File staged = ReportCache.fileFor(getCacheDir(), req);
+   if(res!=RESULT_OK||data==null||data.getData()==null){
+    BG_EXECUTOR.execute(()->ReportCache.deleteQuietly(staged));
+    return;
+   }
+   final Uri uri = data.getData();
+   final Context appCtx = getApplicationContext();
    BG_EXECUTOR.execute(()->{
     try(OutputStream out=appCtx.getContentResolver().openOutputStream(uri)){
-     if(out==null)throw new IOException("null stream");
-     out.write(body.getBytes(StandardCharsets.UTF_8));
-    }catch(Exception e){
+     ReportCache.copyAndDelete(staged, out, java.lang.System.currentTimeMillis());
+    }catch(IOException ex){
+     ReportCache.deleteQuietly(staged);
+     runOnUiIfAlive(()->msg(ex.getMessage()!=null&&ex.getMessage().contains("expired")
+      ?Lang.pick("Report expired; please regenerate it","انتهت صلاحية التقرير؛ أعد إنشاءه")
+      :Lang.pick("Save failed","فشل الحفظ")));
+     return;
+    }catch(Exception ex){
+     ReportCache.deleteQuietly(staged);
      runOnUiIfAlive(()->msg(Lang.pick("Save failed","فشل الحفظ")));
      return;
     }
@@ -573,6 +733,10 @@ public class Main extends Activity {
    });
    return;
   }
+  super.onActivityResult(req, res, data);
+  if (res != RESULT_OK || data == null || data.getData() == null) return;
+  final Uri uri = data.getData();
+  final Context appCtx = getApplicationContext();
   if(req==982){
    BG_EXECUTOR.execute(()->{
     try(InputStream in=appCtx.getContentResolver().openInputStream(uri)){
@@ -903,7 +1067,7 @@ public class Main extends Activity {
  }
  static void feed(History h,android.app.usage.UsageEvents.Event e){h.add(e.getTimeStamp(),e.getEventType(),e.getPackageName(),e.getClassName());}
 
- protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putInt("tab",activeTab);out.putBoolean("detail",detail);if(pending!=null)out.putString("pending_vpn_pkg",pending);}
+ protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putInt("tab",activeTab);out.putBoolean("detail",detail);out.putInt("next_report_req",nextReportReqCode);if(pending!=null)out.putString("pending_vpn_pkg",pending);}
  protected void attachBaseContext(Context c){
   android.content.res.Configuration cfg=new android.content.res.Configuration(c.getResources().getConfiguration());
   Lang.ar=prefs(c).getBoolean("plus_arabic",false);
@@ -998,43 +1162,95 @@ public class Main extends Activity {
   }
  }
 
- private void draw(){
+ private void draw(){ draw(false, false); }
+ private void drawNoOptimize(){ draw(false, false); }
+ private void drawAndOptimize(){ draw(true, true); }
+ private void draw(boolean allowAutoOptimize, boolean forceOptimize){
   if(recovering)return;
-  try{renderPage();}catch(RuntimeException|LinkageError ex){recovery(report(ex));}
+  try{renderPage(allowAutoOptimize, forceOptimize);}catch(RuntimeException|LinkageError ex){recovery(report(ex));}
  }
- private void renderPage() {
-  final int gen = ++version;
+ private void renderPage(boolean allowAutoOptimize, boolean forceOptimize) {
+  version = renderCoord.nextGen();
+  renderTabs();
+  if (!renderCoord.tryAcquireRun(forceOptimize)) return;
+  scheduleRenderPass(allowAutoOptimize);
+ }
+ private void scheduleRenderPass(boolean allowAutoOptimize) {
+  final int gen = renderCoord.currentGen();
   final int tab = activeTab;
   final boolean showDetail = detail;
+  final boolean doForce = renderCoord.consumePendingForceOptimize();
   final Context appCtx = getApplicationContext();
-  renderTabs();
   BG_EXECUTOR.execute(() -> {
-   sample(appCtx);
-   Saver.run(appCtx, false);
-   final BatteryInfo.Snapshot snap = BatteryInfo.read(appCtx);
-   final List<Model.Point> rows = store.loadAll();
-   final List<ChargeTracker.Session> charges = (showDetail && tab == 3) ? store.loadCharges() : Collections.emptyList();
-   final LocalMl.ModelState mlState = (showDetail && tab == 3) ? LocalMl.evaluateAll(rows) : null;
-   runOnUiIfAlive(() -> {
-    if (gen != version || recovering || content == null) return;
-    try {
-     renderCharges = charges;
-     renderMlState = mlState;
-     syncBrightnessState();
-     renderTabs();
-     content.removeAllViews();
-     restoreButton();
-     if (!showDetail) { dashboard(snap, rows); return; }
-     button(content, tr("Back to summary","رجوع للملخص"), MINT, CARD_BG, BORDER, () -> jump(activeTab, false));
-     if (activeTab == 0) drawOverview(snap, rows);
-     else if (activeTab == 1) drawAutopilotTab(snap, rows);
-     else if (activeTab == 2) drawApplicationsTab(snap, rows);
-     else if (activeTab == 3) drawAnalytics(snap, rows);
-     else drawSettingsTab(snap, rows);
-    } catch (RuntimeException | LinkageError ex) {
-     recovery(report(ex));
+   try {
+    if (!renderCoord.isLatest(gen)) return;
+    final boolean runOpt = renderCoord.shouldRunOptimize(allowAutoOptimize, doForce, java.lang.System.currentTimeMillis());
+    if (runOpt) {
+     try {
+      sample(appCtx);
+     } catch (RuntimeException | LinkageError ex) {
+      android.util.Log.w("PulseK", "Background sample failed", ex);
+     }
+     if (!renderCoord.isLatest(gen)) return;
+     try {
+      Saver.run(appCtx, false);
+     } catch (RuntimeException | LinkageError ex) {
+      android.util.Log.w("PulseK", "Background Saver.run failed", ex);
+     }
     }
-   });
+    if (!renderCoord.isLatest(gen)) return;
+    final BatteryInfo.Snapshot snap = BatteryInfo.read(appCtx);
+    final List<Model.Point> rows;
+    final List<ChargeTracker.Session> charges;
+    try {
+     rows = store.loadAll();
+     if (!renderCoord.isLatest(gen)) return;
+     charges = (showDetail && tab == 3) ? store.loadCharges() : Collections.emptyList();
+    } catch (RuntimeException | LinkageError ex) {
+     final String trace = report(ex);
+     runOnUiIfAlive(() -> { if (!recovering) recovery(trace); });
+     return;
+    }
+    if (!renderCoord.isLatest(gen)) return;
+    LocalMl.ModelState mlState = null;
+    if (showDetail && tab == 3) {
+     try {
+      mlState = LocalMl.evaluateAll(rows);
+     } catch (RuntimeException | LinkageError ex) {
+      android.util.Log.w("PulseK", "Background LocalMl evaluation failed", ex);
+      mlState = new LocalMl.ModelState();
+     }
+    }
+    if (!renderCoord.isLatest(gen)) return;
+    final LocalMl.ModelState finalMlState = mlState;
+    runOnUiIfAlive(() -> {
+     if (!renderCoord.isLatest(gen) || recovering || content == null) return;
+     try {
+      renderCharges = charges;
+      renderMlState = finalMlState;
+      syncBrightnessState();
+      renderTabs();
+      content.removeAllViews();
+      restoreButton();
+      if (!showDetail) { dashboard(snap, rows); return; }
+      button(content, tr("Back to summary","رجوع للملخص"), MINT, CARD_BG, BORDER, () -> jump(activeTab, false));
+      if (activeTab == 0) drawOverview(snap, rows);
+      else if (activeTab == 1) drawAutopilotTab(snap, rows);
+      else if (activeTab == 2) drawApplicationsTab(snap, rows);
+      else if (activeTab == 3) drawAnalytics(snap, rows);
+      else drawSettingsTab(snap, rows);
+     } catch (RuntimeException | LinkageError ex) {
+      recovery(report(ex));
+     }
+    });
+   } catch (RuntimeException | LinkageError ex) {
+    final String trace = report(ex);
+    runOnUiIfAlive(() -> { if (!recovering) recovery(trace); });
+   } finally {
+    if (renderCoord.finishRunAndShouldRerun()) {
+     scheduleRenderPass(false);
+    }
+   }
   });
  }
 
@@ -1049,12 +1265,17 @@ public class Main extends Activity {
    final boolean auto=Saver.state(this).getBoolean("started",false);
    final Context appCtx=getApplicationContext();
    BG_EXECUTOR.execute(()->{
-    Saver.run(appCtx,true);
-    final boolean stopped=!Saver.active(appCtx);
-    runOnUiIfAlive(()->{
-     if(stopped&&auto&&p.getBoolean("enabled",false))toggleLearning();
-     else draw();
-    });
+    try{
+     Saver.run(appCtx,true);
+     final boolean stopped=!Saver.active(appCtx);
+     runOnUiIfAlive(()->{
+      if(stopped&&auto&&p.getBoolean("enabled",false))toggleLearning();
+      else draw();
+     });
+    }catch(RuntimeException|LinkageError ex){
+     final String trace=report(ex);
+     runOnUiIfAlive(()->{if(!recovering)recovery(trace);});
+    }
    });
    return;
   }
@@ -1151,7 +1372,7 @@ public class Main extends Activity {
    clp.setMarginEnd(dp(6));
    chip.setOnClickListener(v -> {
     Saver.setMode(this, mId);
-    draw();
+    drawAndOptimize();
    });
    strip.addView(chip, clp);
   }
@@ -1442,15 +1663,37 @@ public class Main extends Activity {
   catch (Exception e) { msg(Lang.pick("Couldn't open file manager","تعذّر فتح مدير الملفات")); }
  }
 
- private String reportPayload;
  private void present(String report){
   new AlertDialog.Builder(this).setTitle(Lang.pick("Preview report","معاينة التقرير")).setMessage(report)
    .setPositiveButton(Lang.pick("Share","مشاركة"),(d,i)->launch(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,report),Lang.pick("Share with ChatGPT","شارك مع ChatGPT"))))
    .setNegativeButton(Lang.pick("Cancel","إلغاء"),null).setNeutralButton(Lang.pick("Save","حفظ"),(d,i)->new AlertDialog.Builder(this).setItems(new String[]{"TXT","JSON"},(x,k)->{
-    String outBody=k==0?report:"{\"report\":"+org.json.JSONObject.quote(report)+"}";
-    reportPayload=outBody;
-    savePendingReport(outBody);
-    requestExport(981,k==0?"text/plain":"application/json",k==0?"PulseK.txt":"PulseK.json");
+    final String outBody=k==0?report:"{\"report\":"+org.json.JSONObject.quote(report)+"}";
+    final String mime=k==0?"text/plain":"application/json";
+    final String fileName=k==0?"PulseK.txt":"PulseK.json";
+    final int reqCode=ReportCache.allocateReqCode(nextReportReqCode);
+    nextReportReqCode=reqCode;
+    final File staged=ReportCache.fileFor(getCacheDir(),reqCode);
+    BG_EXECUTOR.execute(()->{
+     try{
+      ReportCache.stage(staged,outBody);
+     }catch(Exception ex){
+      ReportCache.deleteQuietly(staged);
+      runOnUiIfAlive(()->msg(Lang.pick("Couldn't stage report for saving: ","تعذر تجهيز التقرير للحفظ: ")+(ex.getMessage()!=null?ex.getMessage():"I/O error")));
+      return;
+     }
+     runOnUiIfAlive(()->{
+      Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT);
+      intent.addCategory(Intent.CATEGORY_OPENABLE);
+      intent.setType(mime);
+      intent.putExtra(Intent.EXTRA_TITLE,fileName);
+      try{
+       startActivityForResult(intent,reqCode);
+      }catch(Exception ex){
+       BG_EXECUTOR.execute(()->ReportCache.deleteQuietly(staged));
+       msg(Lang.pick("Couldn't open file save dialog","تعذّر فتح نافذة حفظ الملف"));
+      }
+     });
+    });
    }).show()).show();
  }
  private void previewRec(String raw,List<Model.Point> rows){
@@ -1477,7 +1720,7 @@ public class Main extends Activity {
      Object v=a.getValue();String k=a.getKey();
      if(v instanceof Integer)e.putInt(k,(Integer)v);else if(v instanceof Boolean)e.putBoolean(k,(Boolean)v);else e.remove(k);
     }
-    if(e.commit()){u.edit().clear().apply();draw();}
+    if(e.commit()){u.edit().clear().apply();drawAndOptimize();}
    }).setNegativeButton(Lang.pick("Cancel","إلغاء"),null).show();
  }
  private void addReports(LinearLayout panel,List<Model.Point> rows,boolean names){
@@ -1552,7 +1795,7 @@ public class Main extends Activity {
   if(!rec.appBuckets.isEmpty())sum.append("manual app review=").append(rec.appBuckets.size());
   store.logGptAction(java.lang.System.currentTimeMillis(), sum.toString().trim(), prevMode, beforeRate, "applied");
   msg(Lang.pick("Preferences saved. Failed or conflicting system settings ","تم حفظ التفضيلات. إعدادات نظام متعذرة أو متعارضة ")+rejected+Lang.pick(" • Apps for manual review"," • التطبيقات للمراجعة اليدوية"));
-  draw();
+  drawAndOptimize();
  }
 
  private float currentDisplayHz() {
@@ -1770,7 +2013,7 @@ public class Main extends Activity {
     p.edit().putBoolean("exp_auto_advance",false).apply();
     if(ExperimentStore.loadActive(this)!=null&&!ExperimentStore.abortActive(this))msg(Lang.pick("Couldn't restore experiment; check permissions","تعذر استرجاع التجربة، راجع الأذونات"));
    }
-   draw();
+   drawAndOptimize();
   });
   apCard.addView(text(Lang.pick("Level applies to AI Autopilot mode. App restrictions require your confirmation, and Emergency Stop halts automatic changes in all modes.","المستوى يخص وضع AI Autopilot. تقييد التطبيقات يحتاج تأكيدك، وإيقاف الطوارئ يوقف التغييرات الآلية في كل الأوضاع."),11,MUTED,false,Gravity.START));
   button(apCard, Lang.pick("Change autonomy level (0–3)","تغيير مستوى الاستقلالية (0–3)"), WHITE, CARD_BG, BORDER, () -> {
@@ -1780,7 +2023,7 @@ public class Main extends Activity {
    };
    new AlertDialog.Builder(this).setTitle(Lang.pick("Autopilot autonomy level","مستوى استقلالية الطيار الآلي")).setSingleChoiceItems(names, apLevel, (d, which) -> {
     p.edit().putInt("autopilot_level", which).apply();
-    d.dismiss(); draw();
+    d.dismiss(); drawAndOptimize();
    }).show();
   });
   boolean optScan=p.getBoolean("idle_scan_opt_in",false);
@@ -1948,7 +2191,7 @@ public class Main extends Activity {
    autoModeOn, true, () -> {
     if (!autoModeOn) p.edit().putInt("fallback_power_mode", Saver.activeMode(this)).apply();
     p.edit().putBoolean("auto_mode_enabled", !autoModeOn).apply();
-    draw();
+    drawAndOptimize();
    });
   boolean modeLocked = p.getBoolean("auto_mode_lock", false);
   addToggleRow(schedCard, Lang.pick("Manual mode lock (Mode Lock)","قفل الوضع اليدوي (Mode Lock)"),

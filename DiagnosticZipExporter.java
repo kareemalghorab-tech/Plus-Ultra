@@ -64,6 +64,65 @@ class DiagnosticZipExporter {
   return stJson.toString();
  }
 
+ /** Pure-Java invariant: blocks raw/unredacted entries in privacy mode. */
+ static boolean isPrivacyEntryAllowed(String entryPath) {
+  if (entryPath == null) return false;
+  if (entryPath.contains("/raw/") || entryPath.startsWith("raw/")) return false;
+  if (entryPath.endsWith("/developer.txt") || entryPath.equals("developer.txt")) return false;
+  if (entryPath.endsWith("/measurements.json") || entryPath.equals("measurements.json")) return false;
+  return true;
+ }
+
+ /** Pure-Java helper: builds app_consumption.json with redaction in privacy mode. */
+ static String buildAppsJson(BatteryStatsParser.Report bs, boolean privacyRedact) {
+  StringBuilder appsJson = new StringBuilder("[\n");
+  if (bs != null) {
+   for (int i = 0; i < Math.min(20, bs.topApps.size()); i++) {
+    BatteryStatsParser.AppDrain a = bs.topApps.get(i);
+    if (i > 0) appsJson.append(",\n");
+    String lbl = privacyRedact ? ("app_" + (i + 1)) : a.label;
+    appsJson.append(String.format(Locale.US,
+     "  {\"uid\":\"%s\",\"label\":\"%s\",\"mah\":%s,\"shared\":%s,\"restrictable\":%s,\"wlMin\":%.1f,\"alarms\":%d}",
+     privacyRedact ? "hidden" : escJson(a.uid), escJson(lbl), a.mah > 0 ? String.format(Locale.US, "%.2f", a.mah) : "null", a.sharedUid, a.restrictable, a.wakelockMs / 60000.0, a.alarmWakeups));
+   }
+  }
+  appsJson.append("\n]\n");
+  return appsJson.toString();
+ }
+
+ /** Pure-Java helper: builds wakelocks.json with redaction in privacy mode. */
+ static String buildWakelocksJson(WakelockEngine.Report wl, boolean privacyRedact) {
+  StringBuilder wlJson = new StringBuilder("{\"partial\":[\n");
+  if (wl != null) {
+   for (int i = 0; i < wl.topPartial.size(); i++) {
+    WakelockEngine.RankedEntry w = wl.topPartial.get(i);
+    if (i > 0) wlJson.append(",\n");
+    wlJson.append(String.format(Locale.US, "  {\"name\":\"%s\",\"min\":%.1f,\"count\":%d,\"tag\":\"%s\"}",
+     privacyRedact ? "lock_" + i : escJson(w.name), w.totalMs / 60000.0, w.count, privacyRedact ? "hidden" : escJson(w.tag)));
+   }
+  }
+  wlJson.append("\n]}\n");
+  return wlJson.toString();
+ }
+
+ /** Pure-Java helper: builds optimizer_actions.json with redaction in privacy mode. */
+ static String buildOptimizerActionsJson(String diagLog, boolean privacyRedact) {
+  return "{\"diagLog\":\"" + (privacyRedact ? "redacted" : escJson(diagLog)) + "\"}\n";
+ }
+
+ /** Pure-Java helper: builds network.json without signal strength/RSSI identifiers in privacy mode. */
+ static String buildNetworkJson(String networkLabel, int wifiMin, int cellMin, boolean privacyRedact) {
+  String current = networkLabel == null ? "unknown" : networkLabel;
+  if (privacyRedact) {
+   String lower = current.toLowerCase(Locale.US);
+   if (lower.startsWith("wi-fi") || lower.contains("wifi")) current = "Wi-Fi";
+   else if (lower.contains("mobile") || lower.contains("بيانات")) current = "Cellular";
+   else if (lower.contains("offline") || lower.contains("بدون")) current = "Offline";
+   else current = "unknown";
+  }
+  return "{\"current\":\"" + escJson(current) + "\",\"wifiMin\":" + wifiMin + ",\"cellMin\":" + cellMin + "}\n";
+ }
+
  /** Pure-Java helper: builds device.json, redacting firmware build string in privacy mode. */
  static String buildDeviceJson(String appVersion, long versionCode, String manufacturer, String model,
                                String androidRel, int sdk, String buildDisplay, boolean privacyRedact) {
@@ -106,11 +165,11 @@ class DiagnosticZipExporter {
 
   CountingOutputStream counter = new CountingOutputStream(new BufferedOutputStream(out, STREAM_BUFFER_BYTES));
   try (ZipOutputStream zos = new ZipOutputStream(counter)) {
-   put(zos, "PulseK-Diagnostics/device.json",
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/device.json",
     buildDeviceJson(AppVersion.name(c), AppVersion.code(c), Build.MANUFACTURER, Build.MODEL,
      Build.VERSION.RELEASE, Build.VERSION.SDK_INT, Build.DISPLAY, privacyRedactApps));
 
-   put(zos, "PulseK-Diagnostics/permissions.json",
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/permissions.json",
     "{\n  \"WRITE_SETTINGS\": " + TipsEngine.hasWriteSettings(c) + ",\n"
     + "  \"WRITE_SECURE_SETTINGS\": " + TipsEngine.hasWriteSecure(c) + ",\n"
     + "  \"DUMP\": " + ShizukuBridge.hasDumpPermission(c) + ",\n"
@@ -122,7 +181,7 @@ class DiagnosticZipExporter {
     + "  \"shizukuUid\": " + ShizukuBridge.serverUid() + "\n}\n");
 
    IntervalEngine.Summary s24 = IntervalEngine.summarize(rows, System.currentTimeMillis() - 86400000L);
-   put(zos, "PulseK-Diagnostics/battery_summary.json",
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/battery_summary.json",
     String.format(Locale.US,
      "{\n  \"level\": %d,\n  \"tempC\": %s,\n  \"voltageMv\": %d,\n  \"cycleCount\": %s,\n"
      + "  \"samples24h\": %d,\n  \"allPctHr\": %.2f,\n  \"screenOnPctHr\": %.2f,\n  \"screenOffPctHr\": %.2f,\n  \"mixedPctHr\": %.2f,\n  \"mode\": %d\n}\n",
@@ -133,65 +192,45 @@ class DiagnosticZipExporter {
      s24.totalSamples, s24.allRate, s24.screenOnRate, s24.screenOffRate, s24.mixedRate,
      Saver.activeMode(c)));
 
-   StringBuilder appsJson = new StringBuilder("[\n");
-   if (bs != null) {
-    for (int i = 0; i < Math.min(20, bs.topApps.size()); i++) {
-     BatteryStatsParser.AppDrain a = bs.topApps.get(i);
-     if (i > 0) appsJson.append(",\n");
-     String lbl = privacyRedactApps ? ("app_" + (i + 1)) : a.label;
-     appsJson.append(String.format(Locale.US,
-      "  {\"uid\":\"%s\",\"label\":\"%s\",\"mah\":%s,\"shared\":%s,\"restrictable\":%s,\"wlMin\":%.1f,\"alarms\":%d}",
-      privacyRedactApps ? "hidden" : escJson(a.uid), escJson(lbl), a.mah > 0 ? String.format(Locale.US, "%.2f", a.mah) : "null", a.sharedUid, a.restrictable, a.wakelockMs / 60000.0, a.alarmWakeups));
-    }
-   }
-   appsJson.append("\n]\n");
-   put(zos, "PulseK-Diagnostics/app_consumption.json", appsJson.toString());
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/app_consumption.json", buildAppsJson(bs, privacyRedactApps));
 
    WakelockEngine.Report wl = WakelockEngine.analyze(bs);
-   StringBuilder wlJson = new StringBuilder("{\"partial\":[\n");
-   for (int i = 0; i < wl.topPartial.size(); i++) {
-    WakelockEngine.RankedEntry w = wl.topPartial.get(i);
-    if (i > 0) wlJson.append(",\n");
-    wlJson.append(String.format(Locale.US, "  {\"name\":\"%s\",\"min\":%.1f,\"count\":%d,\"tag\":\"%s\"}",
-     privacyRedactApps ? "lock_" + i : escJson(w.name), w.totalMs / 60000.0, w.count, privacyRedactApps ? "hidden" : escJson(w.tag)));
-   }
-   wlJson.append("\n]}\n");
-   put(zos, "PulseK-Diagnostics/wakelocks.json", wlJson.toString());
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/wakelocks.json", buildWakelocksJson(wl, privacyRedactApps));
 
-   put(zos, "PulseK-Diagnostics/alarms.json", "{\"totalWakeupAlarms\":" + wl.totalWakeups + "}\n");
-   put(zos, "PulseK-Diagnostics/network.json",
-    "{\"current\":\"" + escJson(snap != null ? snap.networkLabel() : "unknown") + "\",\"wifiMin\":" + s24.wifiMin + ",\"cellMin\":" + s24.cellMin + "}\n");
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/alarms.json", "{\"totalWakeupAlarms\":" + wl.totalWakeups + "}\n");
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/network.json",
+    buildNetworkJson(snap != null ? snap.networkLabel() : "unknown", s24.wifiMin, s24.cellMin, privacyRedactApps));
 
    IdleAnalyzer.IdleReport idr = IdleAnalyzer.analyze(bs, wl.totalWakeups);
-   put(zos, "PulseK-Diagnostics/system_window.json", bs == null ? "null\n" : String.format(Locale.US,
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/system_window.json", bs == null ? "null\n" : String.format(Locale.US,
     "{\"window\":\"batterystats --charged\",\"durationMs\":%.0f,\"screenOffMs\":%.0f,\"offSleepPct\":%s,\"offPctHr\":%s,\"computedMah\":%s,\"wifiMah\":%s,\"mobileRadioMah\":%s}\n",
     bs.realtimeMs, bs.screenOffMs, value(idr.screenOffSleepPct), value(bs.screenOffDrainPerHr), value(bs.totalEstMah), value(bs.wifiMah), value(bs.cellStandbyMah)));
-   put(zos, "PulseK-Diagnostics/sleep.json",
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/sleep.json",
     String.format(Locale.US, "{\"deepSleepPct\":%.1f,\"verdict\":\"%s\",\"summary\":\"%s\"}\n",
      idr.deepSleepPct, escJson(idr.verdict), escJson(idr.summaryAr)));
 
-   put(zos, "PulseK-Diagnostics/temperature.json",
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/temperature.json",
     "{\"tempC\":" + (snap != null && Double.isFinite(snap.tempC) ? snap.tempC : "null")
     + ",\"thermalStatus\":" + (snap != null ? snap.thermalStatus : -1) + "}\n");
 
-   put(zos, "PulseK-Diagnostics/optimizer_actions.json",
-    "{\"diagLog\":\"" + (privacyRedactApps ? "redacted" : escJson(DiagLog.read(c))) + "\"}\n");
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/optimizer_actions.json",
+    buildOptimizerActionsJson(DiagLog.read(c), privacyRedactApps));
 
-   put(zos, "PulseK-Diagnostics/experiments.json", "{\"count\":" + ExperimentStore.loadAll(c).size() + "}\n");
-   put(zos, "PulseK-Diagnostics/ai_predictions.json",
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/experiments.json", "{\"count\":" + ExperimentStore.loadAll(c).size() + "}\n");
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/ai_predictions.json",
     "{\"autopilotLevel\":" + Main.prefs(c).getInt("autopilot_level", 1) + ",\"emergencyStop\":" + Main.prefs(c).getBoolean("autopilot_stop", false) + "}\n");
 
    if (includeRawDumps && !privacyRedactApps) {
-    put(zos, "PulseK-Diagnostics/measurements.json", DataCodec.toJson(rows));
-    put(zos, "PulseK-Diagnostics/developer.txt", DiagLog.buildFullReport(c, snap, bs, ""));
+    put(zos, false, "PulseK-Diagnostics/measurements.json", DataCodec.toJson(rows));
+    put(zos, false, "PulseK-Diagnostics/developer.txt", DiagLog.buildFullReport(c, snap, bs, ""));
    }
    Map<String, SettingsOwnership.Entry> own = Store.get(c).loadOwnership();
-   put(zos, "PulseK-Diagnostics/settings.json", buildSettingsJson(own.values(), privacyRedactApps));
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/settings.json", buildSettingsJson(own.values(), privacyRedactApps));
 
    if (needRawDump) {
     // Reuse the single fresh batterystats capture rather than running dumpsys twice.
     String rawBs = (fresh != null && fresh.ok) ? fresh.output : "UNAVAILABLE";
-    put(zos, "PulseK-Diagnostics/raw/batterystats.txt", rawBs);
+    put(zos, false, "PulseK-Diagnostics/raw/batterystats.txt", rawBs);
     fresh = null; // allow GC before fetching remaining raw dumps
     addCmd(zos, c, "PulseK-Diagnostics/raw/batterystats_checkin.txt", new String[]{"dumpsys", "batterystats", "--charged", "--checkin"}, true);
     addCmd(zos, c, "PulseK-Diagnostics/raw/battery.txt", new String[]{"dumpsys", "battery"}, true);
@@ -209,10 +248,13 @@ class DiagnosticZipExporter {
  private static void addCmd(ZipOutputStream zos, Context c, String path, String[] cmd, boolean allowDump) throws IOException {
   ShizukuBridge.CmdResult r = ShizukuBridge.exec(c, cmd, allowDump);
   String content = r.ok ? r.output : ("UNAVAILABLE (source=" + r.source + ", rc=" + r.exitCode + ", err=" + r.error + ")\n");
-  put(zos, path, content);
+  put(zos, false, path, content);
  }
 
- private static void put(ZipOutputStream zos, String name, String content) throws IOException {
+ private static void put(ZipOutputStream zos, boolean privacyMode, String name, String content) throws IOException {
+  if (privacyMode && !isPrivacyEntryAllowed(name)) {
+   throw new IOException("Privacy policy blocked archive entry: " + name);
+  }
   zos.putNextEntry(new ZipEntry(name));
   if (content != null && !content.isEmpty()) {
    zos.write(content.getBytes(StandardCharsets.UTF_8));
