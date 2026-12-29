@@ -275,6 +275,16 @@ public class Main extends Activity {
  private int selectedPeriodHrs = 24;
  private List<ChargeTracker.Session> renderCharges = Collections.emptyList();
  private LocalMl.ModelState renderMlState = new LocalMl.ModelState();
+ private static volatile long cachedMlRev = -1L;
+ private static volatile LocalMl.ModelState cachedMlState;
+ private static synchronized LocalMl.ModelState getCachedMlState(Store store, List<Model.Point> rows) {
+  long rev = store.sampleRevision();
+  if (cachedMlState != null && cachedMlRev == rev) return cachedMlState;
+  LocalMl.ModelState st = LocalMl.evaluateAll(rows);
+  cachedMlState = st;
+  cachedMlRev = rev;
+  return st;
+ }
  private static final long MIN_INTERVAL_MS = 1500000L; // 25 min
  private static final long MAX_INTERVAL_MS = 7200000L; // 2 hr
  private static final long CHARGE_RISE_UAH = 15000L;   // 15 mAh jitter guard
@@ -304,10 +314,14 @@ public class Main extends Activity {
  }
 
  static synchronized void sample(Context c) {
+  PerfMonitor.recordSampleAttempt();
   SharedPreferences p = prefs(c);
   Store store = Store.get(c);
   store.migrateFromLegacy(p);
-  if (!p.getBoolean("enabled", false)) return;
+  if (!p.getBoolean("enabled", false)) {
+   PerfMonitor.recordSampleSkipped();
+   return;
+  }
 
   BatteryInfo.Snapshot snap = BatteryInfo.read(c);
   int oldLevel = p.getInt("level", -1);
@@ -320,6 +334,7 @@ public class Main extends Activity {
   SharedPreferences.Editor e = p.edit();
   if (snap.isChargingOrFull() || snap.level < 0) {
    e.remove("level").remove("last").remove("predict").remove("counter").remove("minutes").apply();
+   PerfMonitor.recordSampleSkipped();
    return;
   }
 
@@ -328,11 +343,15 @@ public class Main extends Activity {
    && snap.chargeCounterUah > oldCounter + CHARGE_RISE_UAH;
   if (chargeDetected) {
    saveBaseline(e, snap, now).remove("last").remove("predict").remove("minutes").apply();
+   PerfMonitor.recordSampleSkipped();
    return;
   }
 
   int step=Tracker.step(oldLevel,snap.level,dt,oldSaver,snap.saver);
-  if(step==Tracker.WAIT)return;
+  if(step==Tracker.WAIT) {
+   PerfMonitor.recordSampleSkipped();
+   return;
+  }
   long oldElapsed = p.getLong("elapsed_ms", -1);
   long curElapsed = android.os.SystemClock.elapsedRealtime();
   int startScreen = p.getInt("screen", snap.screenOn);
@@ -382,18 +401,22 @@ public class Main extends Activity {
    double est=p.getLong("forecast_for_start",-1)==oldTime?p.getFloat("predict",-1):-1;
    Model.Point record = new Model.Point(now, startHour, startWeekend, snap.saver, effScreen, startTemp, previous, rate, durMin, oldLevel, snap.level, est, ir.networkClass, startThermal, complete?ir.screenOnFraction:-1, snap.voltageMv, snap.chargeCounterUah, snap.wifiRssi, snap.cellSignalLevel, mixed, ir.mahPerHr);
    store.insert(record);
+   PerfMonitor.recordSampleRecorded();
    double forecast = -1;
-   history.add(record);
-   LocalMl.ModelState mlState = LocalMl.evaluateAll(history);
+   ArrayList<Model.Point> evalHistory = new ArrayList<>(history.size() + 1);
+   evalHistory.addAll(history);
+   evalHistory.add(record);
+   LocalMl.ModelState mlState = getCachedMlState(store, evalHistory);
    Calendar cal = Calendar.getInstance();
    Model.Point fq = new Model.Point(now, cal.get(11), Model.isWeekendDay(cal.get(7)), snap.saver, snap.screenOn, snap.tempC, rate, 0, 0, -1, -1, -1, snap.networkType, snap.thermalStatus);
    if (!"baseline".equals(mlState.winner)) {
-    forecast = LocalMl.predictBest(history, fq, mlState);
-   } else if (Model.useKnn(Model.evaluate(history))) {
-    forecast = Model.estimate(history, fq);
+    forecast = LocalMl.predictBest(evalHistory, fq, mlState);
+   } else if (Model.useKnn(Model.evaluate(evalHistory))) {
+    forecast = Model.estimate(evalHistory, fq);
    }
    e.putLong("forecast_for_start",now).putFloat("evaluated_forecast",(float)est).putFloat("predict", (float) forecast).putFloat("last", (float) rate).putLong("minutes", durMin);
   } else {
+   PerfMonitor.recordSampleSkipped();
    e.remove("last").remove("predict").remove("minutes");
   }
   e.putLong("elapsed_ms", curElapsed);
@@ -415,24 +438,76 @@ public class Main extends Activity {
   return e;
  }
 
+ private static String quickConfidenceLabel(int sampleCount) {
+  if (sampleCount >= 30) return "high";
+  if (sampleCount >= 12) return "medium";
+  if (sampleCount >= 3) return "low";
+  return "insufficient";
+ }
+
  public static class Sampler extends JobService {
   private volatile JobParameters active;
   public boolean onStartJob(JobParameters params) {
    active=params;
-   new Thread(()->{
-    try{sample(this);if(active!=params)return;Saver.scanIfDue(this);if(active!=params)return;Saver.run(this,false);
-    long now=System.currentTimeMillis();
-    SharedPreferences daily=prefs(this);
-    if(now-daily.getLong("digest_time",0)>=86400000L){
-     List<Model.Point> history=Store.get(this).loadAll();
-     if(!history.isEmpty())daily.edit().putLong("digest_time",now).putString("digest_text",ChatGptBridge.buildPromptReport(AppVersion.label(this),Lang.pick("Last day","آخر يوم"),IntervalEngine.summarize(history,now-86400000L),Saver.activeMode(this),null,false)).apply();
+   Thread t = new Thread(()->{
+    try{
+     sample(this);
+     if(active!=params)return;
+     SharedPreferences daily=prefs(this);
+     BatteryInfo.Snapshot snap=BatteryInfo.read(this);
+     long offSince=Saver.state(this).getLong("off_since",-1L);
+     long elapsed=android.os.SystemClock.elapsedRealtime();
+     long offDurMs=(snap.screenOn==0&&offSince>0&&elapsed>=offSince)?(elapsed-offSince):0L;
+     long now=java.lang.System.currentTimeMillis();
+     long lastAct=daily.getLong("last_user_activity_ms",-1L);
+     long sinceAct=lastAct>0&&now>=lastAct?(now-lastAct):-1L;
+     String conf=quickConfidenceLabel(Store.get(this).count());
+     AdaptiveScheduler.SchedulePlan plan=AdaptiveScheduler.plan(new AdaptiveScheduler.ContextState(
+      daily.getBoolean("enabled",false),
+      Saver.active(this),
+      snap.isChargingOrFull(),
+      snap.screenOn==1,
+      snap.level,
+      daily.getFloat("last",-1f),
+      offDurMs,
+      snap.thermalStatus,
+      sinceAct,
+      conf
+     ));
+     PerfMonitor.recordScheduleIntervalMin(plan.intervalMin);
+     Saver.scanIfDue(this, plan.allowIdleScan);
+     if(active!=params)return;
+     Saver.run(this,false);
+     if(daily.getBoolean("enabled",false)){
+      int curPeriodMin=daily.getInt("adaptive_interval_min",30);
+      if(AdaptiveScheduler.shouldReschedule(curPeriodMin,plan.intervalMin)){
+       JobScheduler jobs=getSystemService(JobScheduler.class);
+       if(jobs!=null){
+        JobInfo j=new JobInfo.Builder(JOB_ID,new ComponentName(this,Sampler.class))
+         .setPeriodic(plan.intervalMs)
+         .setPersisted(true)
+         .build();
+        if(jobs.schedule(j)==JobScheduler.RESULT_SUCCESS){
+         daily.edit().putInt("adaptive_interval_min",plan.intervalMin).apply();
+        }
+       }
+      }
+     }
+     long sinceDigest=now-daily.getLong("digest_time",0);
+     if(AdaptiveScheduler.shouldRunDailyDigest(snap.screenOn==1,snap.isChargingOrFull(),plan.deferNonEssential,sinceDigest)){
+      List<Model.Point> recent=Store.get(this).loadSince(now-86400000L);
+      if(!recent.isEmpty())daily.edit().putLong("digest_time",now).putString("digest_text",ChatGptBridge.buildPromptReport(AppVersion.label(this),Lang.pick("Last day","آخر يوم"),IntervalEngine.summarize(recent,now-86400000L),Saver.activeMode(this),null,false)).apply();
+     }
     }
-   }
     catch(RuntimeException ex){android.util.Log.e("PulseK","Sample failed",ex);}
-    finally{new android.os.Handler(getMainLooper()).post(()->{
-     if(active==params){active=null;jobFinished(params,false);}
-    });}
-   },"PulseSampler").start();
+    finally{
+     new android.os.Handler(getMainLooper()).post(()->{
+      if(active==params){active=null;jobFinished(params,false);}
+     });
+    }
+   },"PulseSampler");
+   t.setDaemon(true);
+   t.start();
    return true;
   }
   public boolean onStopJob(JobParameters params){
@@ -682,6 +757,10 @@ public class Main extends Activity {
 
  protected void onResume() {
   super.onResume();
+  long nowResume = java.lang.System.currentTimeMillis();
+  if (p != null && nowResume - p.getLong("last_user_activity_ms", 0L) >= 60000L) {
+   p.edit().putLong("last_user_activity_ms", nowResume).apply();
+  }
   if(!recovering)content.post(()->{if(isUiAlive()&&!recovering){requestOptimization(false);draw();}});
  }
 
@@ -1308,7 +1387,7 @@ public class Main extends Activity {
     LocalMl.ModelState mlState = null;
     if (showDetail && tab == 3) {
      try {
-      mlState = LocalMl.evaluateAll(rows);
+      mlState = getCachedMlState(store, rows);
      } catch (RuntimeException | LinkageError ex) {
       android.util.Log.w("PulseK", "Background LocalMl evaluation failed", ex);
       mlState = new LocalMl.ModelState();
@@ -2191,6 +2270,9 @@ public class Main extends Activity {
    + Lang.pick("\n• Logged commands (DiagLog): OK ","\n• أوامر مسجّلة (DiagLog): نجاح ") + dc[0] + Lang.pick(" / Fail "," / فشل ") + dc[1]
    + Lang.pick("\n• Current memory: ~","\n• الذاكرة الحالية: ~") + ramMb + " MB";
   ovCard.addView(text(selfTxt, 12, WHITE, false, Gravity.START));
+  LinearLayout perfCard = card(content, CARD_BG, 14, 12, 10);
+  perfCard.addView(text(Lang.pick("Internal efficiency monitor","مراقب الكفاءة الداخلي"), 14, TEAL, true, Gravity.START));
+  perfCard.addView(text(PerfMonitor.formatSummary(PerfMonitor.snapshot()), 12, WHITE, false, Gravity.START));
   drawData(rows);
  }
 
@@ -2427,13 +2509,13 @@ public class Main extends Activity {
        .setMessage(Lang.pick("Restore this app immediately and exclude it from Adaptive AI (e.g., due to delayed notifications)?","هل تريد استرجاع التطبيق فورًا وإضافته لاستثناءات Adaptive AI (مثلًا بسبب تأخر إشعارات)؟"))
        .setPositiveButton(Lang.pick("Restore & exclude","استرجاع واستثناء"), (d, i) -> {
         new Thread(()->{
-        if(!AppController.restoreApp(this,rec.pkg,rec.prevBucket,rec.level)){runOnUiThread(()->msg(Lang.pick("Couldn't confirm restoration; check Shizuku and app state","تعذر تأكيد الاسترجاع، راجع Shizuku وحالة التطبيق")));return;}
+        if(!AppController.restoreApp(this,rec.pkg,rec.prevBucket,rec.level)){runOnUiIfAlive(()->msg(Lang.pick("Couldn't confirm restoration; check Shizuku and app state","تعذر تأكيد الاسترجاع، راجع Shizuku وحالة التطبيق")));return;}
         AppController.setUserProtected(this,rec.pkg,true);
         store.upsertAiAction(new AdaptiveAi.ActionRecord(
          rec.pkg, rec.level, rec.prevBucket, rec.beforeRate, rec.appliedAt,
          rec.afterRate, AdaptiveAi.STATUS_USER_BLOCKED, 0, Lang.pick("Rolled back by user","تراجع بطلب المستخدم")
         ));
-        runOnUiThread(()->{msg(Lang.pick("Restored and excluded","تم الاسترجاع والاستثناء"));draw();});}).start();
+        runOnUiIfAlive(()->{msg(Lang.pick("Restored and excluded","تم الاسترجاع والاستثناء"));draw();});}).start();
        })
        .setNegativeButton(Lang.pick("Keep","إبقاء"), null)
        .show();
@@ -2757,7 +2839,7 @@ public class Main extends Activity {
         boolean ok = AppController.restrictApp(this, targetPkg, 1,prev);
         if (ok) store.upsertAiAction(new AdaptiveAi.ActionRecord(targetPkg, 1, prev, Math.max(0, avg24),
          java.lang.System.currentTimeMillis(), -1, AdaptiveAi.STATUS_ACTIVE, 0, Lang.pick("Manual restriction from BatteryStats","تقييد يدوي من BatteryStats")));
-        runOnUiThread(() -> { msg(ok ? Lang.pick("Restricted and verified ✓","تم التقييد والتحقق ✓") : Lang.pick("Couldn't restrict","تعذّر التقييد")); draw(); });
+        runOnUiIfAlive(() -> { msg(ok ? Lang.pick("Restricted and verified ✓","تم التقييد والتحقق ✓") : Lang.pick("Couldn't restrict","تعذّر التقييد")); draw(); });
        }).start();
       });
      }

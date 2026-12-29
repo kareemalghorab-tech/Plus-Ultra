@@ -16,8 +16,13 @@ class Store extends SQLiteOpenHelper {
  static final String AUTOPILOT_TABLE = "autopilot_actions";
  static final int MAX_ROWS = 2000;
  static final int MAX_CHARGES = 200;
+ static final int MAX_GPT_HISTORY = 200;
 
  private static Store instance;
+ private final java.util.concurrent.atomic.AtomicLong sampleRevision = new java.util.concurrent.atomic.AtomicLong(1L);
+ private List<Model.Point> cachedSamples;
+ private long cachedSamplesRev = -1L;
+ private int approxSampleCount = -1;
 
  static synchronized Store get(Context c) {
   if (instance == null) {
@@ -191,6 +196,35 @@ class Store extends SQLiteOpenHelper {
   }
  }
 
+ synchronized long sampleRevision() {
+  return sampleRevision.get();
+ }
+
+ private void invalidateSampleCache() {
+  cachedSamples = null;
+  cachedSamplesRev = -1L;
+  sampleRevision.incrementAndGet();
+ }
+
+ private void ensureSampleCountLocked(SQLiteDatabase db) {
+  if (approxSampleCount >= 0) return;
+  Cursor c = db.rawQuery("SELECT COUNT(*) FROM " + TABLE, null);
+  try {
+   approxSampleCount = c.moveToFirst() ? c.getInt(0) : 0;
+  } finally {
+   c.close();
+  }
+ }
+
+ private void maybePruneLocked(SQLiteDatabase db, int addedRows) {
+  ensureSampleCountLocked(db);
+  approxSampleCount += addedRows;
+  if (approxSampleCount > MAX_ROWS) {
+   prune(db);
+   approxSampleCount = MAX_ROWS;
+  }
+ }
+
  synchronized void migrateFromLegacy(SharedPreferences p) {
   if (p == null || p.getBoolean("migrated_v2", false)) return;
   String raw = p.getString("data", "");
@@ -202,8 +236,11 @@ class Store extends SQLiteOpenHelper {
     for (Model.Point pt : legacy) {
      db.insert(TABLE, null, toValues(pt));
     }
+    approxSampleCount = -1;
     prune(db);
     db.setTransactionSuccessful();
+    invalidateSampleCache();
+    PerfMonitor.recordSqliteWrite();
     p.edit().remove("data").putBoolean("migrated_v2", true).apply();
    } finally {
     db.endTransaction();
@@ -217,13 +254,15 @@ class Store extends SQLiteOpenHelper {
   if (pt == null || !pt.isValidSample()) return;
   SQLiteDatabase db = getWritableDatabase();
   db.insert(TABLE, null, toValues(pt));
-  prune(db);
+  maybePruneLocked(db, 1);
+  invalidateSampleCache();
+  PerfMonitor.recordSqliteWrite();
  }
 
  synchronized int importPoints(List<Model.Point> incoming) {
   if (incoming == null || incoming.isEmpty()) return 0;
   List<Model.Point> existing = loadAll();
-  HashSet<String> seen = new HashSet<>();
+  HashSet<String> seen = new HashSet<>(Math.max(16, existing.size() * 2));
   for (Model.Point p : existing) seen.add(dedupeKey(p));
 
   int added = 0;
@@ -238,59 +277,112 @@ class Store extends SQLiteOpenHelper {
     db.insert(TABLE, null, toValues(p));
     added++;
    }
-   prune(db);
+   if (added > 0) maybePruneLocked(db, added);
    db.setTransactionSuccessful();
+   if (added > 0) {
+    invalidateSampleCache();
+    PerfMonitor.recordSqliteWrite();
+   }
   } finally {
    db.endTransaction();
   }
   return added;
  }
 
+ private static final String[] SAMPLE_COLS = new String[]{
+  "ts", "hour", "weekend", "saver", "screen_on", "temp_c", "prev_rate", "rate",
+  "duration_min", "level_start", "level_end", "estimated", "net_type", "thermal",
+  "screen_on_frac", "voltage_mv", "charge_uah", "wifi_rssi", "cell_level", "mixed_flag", "mah_hr"
+ };
+
+ private static Model.Point readPoint(Cursor cur) {
+  long ts = cur.getLong(0);
+  int hour = cur.getInt(1);
+  int weekend = cur.getInt(2);
+  int saver = cur.getInt(3);
+  int screenOn = cur.getInt(4);
+  double tempC = cur.isNull(5) ? Double.NaN : cur.getDouble(5);
+  double prev = cur.isNull(6) ? -1 : cur.getDouble(6);
+  double rate = cur.getDouble(7);
+  int dur = cur.getInt(8);
+  int lStart = cur.getInt(9);
+  int lEnd = cur.getInt(10);
+  double est = cur.isNull(11) ? -1 : cur.getDouble(11);
+  int netType = cur.isNull(12) ? -1 : cur.getInt(12);
+  int thermal = cur.isNull(13) ? -1 : cur.getInt(13);
+  double scrFrac = cur.isNull(14) ? -1 : cur.getDouble(14);
+  int voltMv = cur.isNull(15) ? -1 : cur.getInt(15);
+  long chgUah = cur.isNull(16) ? -1 : cur.getLong(16);
+  int wifiRssi = cur.isNull(17) || cur.getInt(17) == 0 ? Integer.MIN_VALUE : cur.getInt(17);
+  int cellLvl = cur.isNull(18) ? -1 : cur.getInt(18);
+  int mixed = cur.isNull(19) ? 0 : cur.getInt(19);
+  double mahHr = cur.isNull(20) ? -1 : cur.getDouble(20);
+  return new Model.Point(ts, hour, weekend, saver, screenOn, tempC, prev, rate, dur, lStart, lEnd, est, netType, thermal, scrFrac, voltMv, chgUah, wifiRssi, cellLvl, mixed, mahHr);
+ }
+
  synchronized List<Model.Point> loadAll() {
-  ArrayList<Model.Point> list = new ArrayList<>();
+  long rev = sampleRevision.get();
+  if (cachedSamples != null && cachedSamplesRev == rev) {
+   PerfMonitor.recordSqliteCacheHit();
+   return cachedSamples;
+  }
   SQLiteDatabase db = getReadableDatabase();
-  Cursor cur = db.query(
-   TABLE,
-   new String[]{"ts", "hour", "weekend", "saver", "screen_on", "temp_c", "prev_rate", "rate", "duration_min", "level_start", "level_end", "estimated", "net_type", "thermal", "screen_on_frac", "voltage_mv", "charge_uah", "wifi_rssi", "cell_level", "mixed_flag", "mah_hr"},
-   null, null, null, null,
-   "ts ASC, id ASC"
-  );
+  Cursor cur = db.query(TABLE, SAMPLE_COLS, null, null, null, null, "ts ASC, id ASC");
+  ArrayList<Model.Point> list;
   try {
-   while (cur.moveToNext()) {
-    long ts = cur.getLong(0);
-    int hour = cur.getInt(1);
-    int weekend = cur.getInt(2);
-    int saver = cur.getInt(3);
-    int screenOn = cur.getInt(4);
-    double tempC = cur.isNull(5) ? Double.NaN : cur.getDouble(5);
-    double prev = cur.isNull(6) ? -1 : cur.getDouble(6);
-    double rate = cur.getDouble(7);
-    int dur = cur.getInt(8);
-    int lStart = cur.getInt(9);
-    int lEnd = cur.getInt(10);
-    double est = cur.isNull(11) ? -1 : cur.getDouble(11);
-    int netType = cur.isNull(12) ? -1 : cur.getInt(12);
-    int thermal = cur.isNull(13) ? -1 : cur.getInt(13);
-    double scrFrac = cur.isNull(14) ? -1 : cur.getDouble(14);
-    int voltMv = cur.isNull(15) ? -1 : cur.getInt(15);
-    long chgUah = cur.isNull(16) ? -1 : cur.getLong(16);
-    int wifiRssi = cur.isNull(17) || cur.getInt(17) == 0 ? Integer.MIN_VALUE : cur.getInt(17);
-    int cellLvl = cur.isNull(18) ? -1 : cur.getInt(18);
-    int mixed = cur.isNull(19) ? 0 : cur.getInt(19);
-    double mahHr = cur.isNull(20) ? -1 : cur.getDouble(20);
-    list.add(new Model.Point(ts, hour, weekend, saver, screenOn, tempC, prev, rate, dur, lStart, lEnd, est, netType, thermal, scrFrac, voltMv, chgUah, wifiRssi, cellLvl, mixed, mahHr));
-   }
+   list = new ArrayList<>(Math.max(0, cur.getCount()));
+   while (cur.moveToNext()) list.add(readPoint(cur));
   } finally {
    cur.close();
   }
+  List<Model.Point> unmod = Collections.unmodifiableList(list);
+  cachedSamples = unmod;
+  cachedSamplesRev = rev;
+  approxSampleCount = list.size();
+  PerfMonitor.recordSqliteRead();
+  return unmod;
+ }
+
+ /** Bounded indexed query using idx_samples_ts. */
+ synchronized List<Model.Point> loadSince(long sinceTs) {
+  SQLiteDatabase db = getReadableDatabase();
+  Cursor cur = db.query(TABLE, SAMPLE_COLS, "ts>=?", new String[]{String.valueOf(sinceTs)}, null, null, "ts ASC, id ASC");
+  ArrayList<Model.Point> list;
+  try {
+   list = new ArrayList<>(Math.max(0, cur.getCount()));
+   while (cur.moveToNext()) list.add(readPoint(cur));
+  } finally {
+   cur.close();
+  }
+  PerfMonitor.recordSqliteRead();
+  return list;
+ }
+
+ /** Bounded recent query returning up to {@code limit} newest rows in ascending order. */
+ synchronized List<Model.Point> loadRecent(int limit) {
+  int lim = Math.max(1, Math.min(MAX_ROWS, limit));
+  SQLiteDatabase db = getReadableDatabase();
+  Cursor cur = db.query(TABLE, SAMPLE_COLS, null, null, null, null, "ts DESC, id DESC", String.valueOf(lim));
+  ArrayList<Model.Point> list;
+  try {
+   list = new ArrayList<>(Math.max(0, cur.getCount()));
+   while (cur.moveToNext()) list.add(readPoint(cur));
+  } finally {
+   cur.close();
+  }
+  Collections.reverse(list);
+  PerfMonitor.recordSqliteRead();
   return list;
  }
 
  synchronized int count() {
+  if (approxSampleCount >= 0) return approxSampleCount;
   SQLiteDatabase db = getReadableDatabase();
   Cursor c = db.rawQuery("SELECT COUNT(*) FROM " + TABLE, null);
   try {
-   return c.moveToFirst() ? c.getInt(0) : 0;
+   approxSampleCount = c.moveToFirst() ? c.getInt(0) : 0;
+   PerfMonitor.recordSqliteRead();
+   return approxSampleCount;
   } finally {
    c.close();
   }
@@ -300,6 +392,9 @@ class Store extends SQLiteOpenHelper {
   SQLiteDatabase db = getWritableDatabase();
   db.delete(TABLE, null, null);
   db.delete(CHARGES_TABLE, null, null);
+  approxSampleCount = 0;
+  invalidateSampleCache();
+  PerfMonitor.recordSqliteWrite();
  }
 
  private long insertChargeRow(SQLiteDatabase db, ChargeTracker.Session s) {
@@ -509,6 +604,11 @@ class Store extends SQLiteOpenHelper {
   cv.put("before_rate", beforeRate);
   cv.put("status", status);
   db.insert(GPT_TABLE, null, cv);
+  db.execSQL(
+   "DELETE FROM " + GPT_TABLE + " WHERE id NOT IN ("
+   + "SELECT id FROM " + GPT_TABLE + " ORDER BY id DESC LIMIT " + MAX_GPT_HISTORY + ")"
+  );
+  PerfMonitor.recordSqliteWrite();
  }
 
  synchronized String lastGptSummary() {

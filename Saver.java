@@ -45,8 +45,11 @@ class Saver {
   if (now != goal) {
    if (!putInt(r, key, goal) || getInt(r, key, -1) != goal) return Lang.pick("Failed to apply","تعذّر التطبيق");
    p.edit().putInt(last, goal).apply();
+   PerfMonitor.recordSettingsWrite();
+  } else {
+   PerfMonitor.recordSettingsSkippedUnchanged();
   }
-  if (tier == 0) p.edit().remove(base).remove(last).apply();
+  if (tier == 0 && (p.contains(base) || p.contains(last))) p.edit().remove(base).remove(last).apply();
   String suffix = goal == initial ? Lang.pick(" (not lowered)"," (دون خفض)") : "";
   return (light ? initial + " ← " + goal : (initial / 1000) + " ← " + (goal / 1000) + Lang.pick(" s"," ث")) + suffix;
  }
@@ -54,6 +57,7 @@ class Saver {
  private static volatile BatteryStatsParser.Report cachedStats;
  private static volatile long statsTime; private static volatile BatteryStatsParser.DiffResult latestDiff;
  private static volatile long deltaStart;
+ private static volatile int lastChargingFlag = -1;
  private static final java.util.concurrent.atomic.AtomicBoolean scanning=new java.util.concurrent.atomic.AtomicBoolean();
  static boolean scanEnabled(Context c){
   SharedPreferences data=Main.prefs(c);
@@ -63,7 +67,10 @@ class Saver {
    &&(mode==PowerMode.ADAPTIVE_IDLE||(mode==PowerMode.AI_AUTOPILOT&&data.getInt("autopilot_level",1)==3));
  }
  static void scanIfDue(Context c){
-  if(!scanEnabled(c)||!scanning.compareAndSet(false,true))return;
+  scanIfDue(c, true);
+ }
+ static void scanIfDue(Context c, boolean allowBySchedule){
+  if(!allowBySchedule||!scanEnabled(c)||!scanning.compareAndSet(false,true))return;
   try{
    BatteryInfo.Snapshot b=BatteryInfo.read(c);
    if(b.screenOn!=0||b.level<=15||b.isChargingOrFull()||b.thermalStatus>=2)return;
@@ -98,39 +105,60 @@ class Saver {
  }
  static BatteryStatsParser.Report getCachedStats() { return cachedStats; }
 
+ private static boolean hasActiveAiActions(Context c) {
+  try {
+   Map<String, AdaptiveAi.ActionRecord> actions = Store.get(c).loadAiActions();
+   if (actions == null || actions.isEmpty()) return false;
+   for (AdaptiveAi.ActionRecord rec : actions.values()) {
+    if (rec != null && AdaptiveAi.STATUS_ACTIVE.equals(rec.status)) return true;
+   }
+  } catch (Exception ignored) {}
+  return false;
+ }
+
  private static void evaluateAiRollbacks(Context c, List<Model.Point> rows) {
   if (rows == null || rows.isEmpty()) return;
-  try {
-   Store store = Store.get(c);
-   Map<String, AdaptiveAi.ActionRecord> actions = store.loadAiActions();
-   long now = System.currentTimeMillis();
+  synchronized (Saver.class) {
+   try {
+    Store store = Store.get(c);
+    Map<String, AdaptiveAi.ActionRecord> actions = store.loadAiActions();
+    long now = System.currentTimeMillis();
 
-   for (AdaptiveAi.ActionRecord rec : actions.values()) {
-    if(Main.prefs(c).getBoolean("autopilot_stop",false)||!active(c))return;
-    BatteryStatsParser.Report bs=actionDelta(rec.appliedAt);
-    if(rec.beforeMahHr>0.5||rec.beforeWlMinHr>0.5){
-     if(bs==null||bs.timeOnBatteryMs<=1800000)continue;
+    for (AdaptiveAi.ActionRecord rec : actions.values()) {
+     if(Main.prefs(c).getBoolean("autopilot_stop",false)||!active(c))return;
+     BatteryStatsParser.Report bs=actionDelta(rec.appliedAt);
+     if(rec.beforeMahHr>0.5||rec.beforeWlMinHr>0.5){
+      if(bs==null||bs.timeOnBatteryMs<=1800000)continue;
+     }
+     AdaptiveAi.Evaluation ev = AdaptiveAi.evaluateWithPerApp(rec, rows, bs, now);
+     if (ev == null) continue;
+     if (ev.shouldRollback) {
+      if(!AppController.restoreApp(c, rec.pkg, rec.prevBucket,rec.level))continue;
+     }
+     store.upsertAiAction(ev.updated);
+     DiagLog.record(c, "ai", (ev.shouldRollback ? "rollback " : "keep ") + rec.pkg, true, 0, ev.note);
+     if (Notifier.enabled(c)) {
+      Notifier.post(c, 50 + Math.abs(rec.pkg.hashCode() % 100),
+       ev.shouldRollback ? Lang.pick("Auto-rollback (Adaptive AI)","تراجع تلقائي (Adaptive AI)") : Lang.pick("Kept optimization (Adaptive AI)","تثبيت تحسين (Adaptive AI)"), ev.note);
+     }
     }
-    AdaptiveAi.Evaluation ev = AdaptiveAi.evaluateWithPerApp(rec, rows, bs, now);
-    if (ev == null) continue;
-    if (ev.shouldRollback) {
-     if(!AppController.restoreApp(c, rec.pkg, rec.prevBucket,rec.level))continue;
-    }
-    store.upsertAiAction(ev.updated);
-    DiagLog.record(c, "ai", (ev.shouldRollback ? "rollback " : "keep ") + rec.pkg, true, 0, ev.note);
-    if (Notifier.enabled(c)) {
-     Notifier.post(c, 50 + Math.abs(rec.pkg.hashCode() % 100),
-      ev.shouldRollback ? Lang.pick("Auto-rollback (Adaptive AI)","تراجع تلقائي (Adaptive AI)") : Lang.pick("Kept optimization (Adaptive AI)","تثبيت تحسين (Adaptive AI)"), ev.note);
-    }
+   } catch (Exception ignored) {
    }
-  } catch (Exception ignored) {
   }
  }
 
  static synchronized void run(Context c, boolean stop) {
+  long runStartNs = System.nanoTime();
+  PerfMonitor.recordOptimizationRun();
   SharedPreferences p = state(c);
   BatteryInfo.Snapshot b = BatteryInfo.read(c);
+  int chgFlag = b.isChargingOrFull() ? 1 : 0;
+  if (lastChargingFlag != -1 && lastChargingFlag != chgFlag) {
+   ShizukuBridge.invalidateBatteryStats();
+  }
+  lastChargingFlag = chgFlag;
   SharedPreferences data = Main.prefs(c);
+  boolean isActive = active(c);
   boolean paused=data.getBoolean("autopilot_stop",false)||(activeMode(c)==PowerMode.AI_AUTOPILOT&&data.getInt("autopilot_level",1)<2);
   long nowMs = System.currentTimeMillis();
   long age = nowMs - data.getLong("time", 0);
@@ -138,30 +166,34 @@ class Saver {
   double last = fresh ? data.getFloat("last", -1) : -1;
   double next = fresh ? data.getFloat("predict", -1) : -1;
 
+  boolean alertsOn = Notifier.enabled(c);
   List<Model.Point> rows = null;
-  try {
-   rows = Store.get(c).loadAll();
-  } catch (Exception ignored) {
+  if (isActive || alertsOn) {
+   try {
+    rows = isActive ? Store.get(c).loadAll() : Store.get(c).loadSince(nowMs - 86400000L);
+   } catch (Exception ignored) {
+   }
   }
+  Model.HourlyStats hp = (rows != null && !rows.isEmpty()) ? Model.hourlyProfile(rows) : null;
 
   try {
    ChargeRecorder.update(c, b);
   } catch (Exception ignored) {
   }
 
-  // Evaluate active Adaptive AI actions using per-app delta when available
-  if(active(c)&&!stop&&!paused&&rows!=null&&!rows.isEmpty()&&checking.compareAndSet(false,true)){
+  // Evaluate active Adaptive AI actions only when there is actually an applied action (PERF-05)
+  if(isActive&&!stop&&!paused&&rows!=null&&!rows.isEmpty()&&hasActiveAiActions(c)&&checking.compareAndSet(false,true)){
    final List<Model.Point> snapshot=rows;
    Context app=c.getApplicationContext();
-   new Thread(()->{try{evaluateAiRollbacks(app,snapshot);}finally{checking.set(false);}},"PulseReview").start();
+   Thread reviewThread=new Thread(()->{try{evaluateAiRollbacks(app,snapshot);}finally{checking.set(false);}},"PulseReview");
+   reviewThread.setDaemon(true);
+   reviewThread.start();
   }
-
-
 
   // Autonomous single-variable experiment engine tick
   try {
-   if(active(c)&&!stop&&!paused)ExperimentStore.tick(c, rows);
-   if (active(c)&&!paused&&!stop&&data.getBoolean("exp_auto_advance", false) && ExperimentStore.loadActive(c) == null
+   if(isActive&&!stop&&!paused)ExperimentStore.tick(c, rows);
+   if (isActive&&!paused&&!stop&&data.getBoolean("exp_auto_advance", false) && ExperimentStore.loadActive(c) == null
        && rows != null && rows.size() >= Model.MIN_SAMPLES) {
     ExperimentStore.startNext(c, rows, b);
    }
@@ -171,7 +203,7 @@ class Saver {
   // On-device ML Drain Alert (throttled to max once per 2 hours)
   try {
    double priorPrediction=data.getFloat("evaluated_forecast",-1);
-   if (last >= 0 && priorPrediction >= 0 && Notifier.enabled(c)) {
+   if (last >= 0 && priorPrediction >= 0 && alertsOn) {
     LocalMl.Anomaly an = LocalMl.detectAnomaly(last, priorPrediction);
     long lastAlert = data.getLong("last_anomaly_ts", 0);
     if (an.abnormal && (nowMs - lastAlert) >= 2L * 3600000L) {
@@ -185,23 +217,28 @@ class Saver {
 
   // Always check throttled smart alerts even if adaptive screen saver is off
   try {
-   Notifier.check(c, b, last, next, rows);
+   if (alertsOn) Notifier.check(c, b, last, next, rows, hp);
   } catch (Exception ignored) {
   }
 
-  if (!active(c)) {
-   PulseWidget.updateAll(c);
+  if (!isActive) {
+   PulseWidget.updateAll(c, b);
+   PerfMonitor.recordOptimizationSkipped();
+   PerfMonitor.recordBgDurationMs((System.nanoTime() - runStartNs) / 1_000_000L);
    return;
   }
-  if (stop) p.edit().putBoolean("stop", true).apply();
+  if (stop && !p.getBoolean("stop", false)) p.edit().putBoolean("stop", true).apply();
   try {
    if (!canWrite(c)) {
     if (stop) {
-     TipsEngine.setLowPower(c, false);
-     TipsEngine.setAutoSyncPaused(c, false);
+     if (TipsEngine.prefs(c).getBoolean("we_low_power", false)) TipsEngine.setLowPower(c, false);
+     if (TipsEngine.prefs(c).getBoolean("we_paused_sync", false)) TipsEngine.setAutoSyncPaused(c, false);
     }
-    p.edit().putString("status", Lang.pick("Modification stopped. Restore permission to revert.","التعديل متوقف. أعد الإذن للاسترجاع.")).apply();
-    PulseWidget.updateAll(c);
+    String noPermStatus = Lang.pick("Modification stopped. Restore permission to revert.","التعديل متوقف. أعد الإذن للاسترجاع.");
+    if (!noPermStatus.equals(p.getString("status", null))) p.edit().putString("status", noPermStatus).apply();
+    PulseWidget.updateAll(c, b);
+    PerfMonitor.recordOptimizationSkipped();
+    PerfMonitor.recordBgDurationMs((System.nanoTime() - runStartNs) / 1_000_000L);
     return;
    }
    boolean ending = p.getBoolean("stop", false);
@@ -215,8 +252,7 @@ class Saver {
    int curMin = cal.get(Calendar.MINUTE);
    double hourAvg = -1;
    int hourCount = 0;
-   if (rows != null && !rows.isEmpty()) {
-    Model.HourlyStats hp = Model.hourlyProfile(rows);
+   if (hp != null) {
     hourAvg = hp.avgRates[curHour];
     hourCount = hp.counts[curHour];
    }
@@ -232,13 +268,18 @@ class Saver {
    boolean emergencyStop = data.getBoolean("autopilot_stop", false);
    String autoReason = null;
    if (paused && !ending) {
-    TipsEngine.setLowPower(c,false);TipsEngine.setAutoSyncPaused(c,false);Extras.apply(c,0);Managed.sync(c);
+    if (TipsEngine.prefs(c).getBoolean("we_low_power", false)) TipsEngine.setLowPower(c, false);
+    if (TipsEngine.prefs(c).getBoolean("we_paused_sync", false)) TipsEngine.setAutoSyncPaused(c, false);
+    Extras.apply(c,0);Managed.sync(c);
     String reason0 = !emergencyStop?Lang.pick("Monitoring & recommendations only","مراقبة وتوصيات فقط"):Lang.pick("Emergency Stop is active — no automatic changes","زر الإيقاف الطارئ مفعّل — لا توجد تغييرات تلقائية");
     String timeout0 = adjust(c, SCREEN_OFF_TIMEOUT, 0, PowerMode.of(PowerMode.PERFORMANCE));
     String light0 = adjust(c, SCREEN_BRIGHTNESS, 0, PowerMode.of(PowerMode.PERFORMANCE));
-    p.edit().putInt("tier", 0).putString("reason", reason0)
-     .putString("status", Lang.pick("Automatic changes paused\nScreen timeout ","التغيير الآلي متوقف\nمهلة الشاشة  ") + timeout0 + Lang.pick("\nManual brightness ","\nالسطوع اليدوي  ") + light0).apply();
-    PulseWidget.updateAll(c);
+    String status0 = Lang.pick("Automatic changes paused\nScreen timeout ","التغيير الآلي متوقف\nمهلة الشاشة  ") + timeout0 + Lang.pick("\nManual brightness ","\nالسطوع اليدوي  ") + light0;
+    if (p.getInt("tier", -1) != 0 || !reason0.equals(p.getString("reason", null)) || !status0.equals(p.getString("status", null))) {
+     p.edit().putInt("tier", 0).putString("reason", reason0).putString("status", status0).apply();
+    }
+    PulseWidget.updateAll(c, b);
+    PerfMonitor.recordBgDurationMs((System.nanoTime() - runStartNs) / 1_000_000L);
     return;
    }
    if (!ending && autoModeOn && !modeLocked && prevMode!=PowerMode.AI_AUTOPILOT) {
@@ -275,10 +316,11 @@ class Saver {
 
    PowerMode.Profile profile = PowerMode.of(chosenMode);
    long clock=android.os.SystemClock.elapsedRealtime();
-   long startOff=p.getLong("off_since",-1L);
+   long prevOff=p.getLong("off_since",-1L);
+   long startOff=prevOff;
    if(b.screenOn!=0||plugged||ending) startOff=-1;
    else if(startOff<0||startOff>clock) startOff=clock;
-   p.edit().putLong("off_since",startOff).apply();
+   if(startOff!=prevOff) p.edit().putLong("off_since",startOff).apply();
    boolean inUse=false;
    ScreenOffOptimizer.Decision idlePlan=null;
    if(profile.id==PowerMode.ADAPTIVE_IDLE||profile.id==PowerMode.AI_AUTOPILOT||profile.id==PowerMode.ULTRA_120HZ){
@@ -366,43 +408,64 @@ class Saver {
    String timeout = adjust(c, SCREEN_OFF_TIMEOUT, tier, profile);
    String light = adjust(c, SCREEN_BRIGHTNESS, tier, profile);
 
+   SharedPreferences tipPrefs = TipsEngine.prefs(c);
    String extraLines = "";
    if (!profile.keep120Hz && autoLowPower && profile.allowAutoLowPower && TipsEngine.hasWriteSecure(c)) {
     boolean wantLp = !ending && tier == 2;
-    TipsEngine.setLowPower(c, wantLp);
-    boolean weOn = TipsEngine.prefs(c).getBoolean("we_low_power", false);
+    boolean weOn = tipPrefs.getBoolean("we_low_power", false);
+    if (wantLp != weOn) {
+     TipsEngine.setLowPower(c, wantLp);
+     weOn = tipPrefs.getBoolean("we_low_power", false);
+     PerfMonitor.recordSettingsWrite();
+    } else {
+     PerfMonitor.recordSettingsSkippedUnchanged();
+    }
     extraLines += Lang.pick("\nSystem Battery Saver ","\nتوفير النظام  ") + (weOn ? Lang.pick("enabled automatically","مفعّل تلقائيًا") : Lang.pick("Off","متوقف"));
-   } else {
+   } else if (tipPrefs.getBoolean("we_low_power", false)) {
     TipsEngine.setLowPower(c, false);
+    PerfMonitor.recordSettingsWrite();
    }
 
    if (autoSyncTier2 && profile.allowPauseSync) {
     boolean wantPauseSync = !ending && tier == 2;
-    TipsEngine.setAutoSyncPaused(c, wantPauseSync);
-    boolean wePaused = TipsEngine.prefs(c).getBoolean("we_paused_sync", false);
+    boolean wePaused = tipPrefs.getBoolean("we_paused_sync", false);
+    if (wantPauseSync != wePaused) {
+     TipsEngine.setAutoSyncPaused(c, wantPauseSync);
+     wePaused = tipPrefs.getBoolean("we_paused_sync", false);
+     PerfMonitor.recordSettingsWrite();
+    } else {
+     PerfMonitor.recordSettingsSkippedUnchanged();
+    }
     extraLines += Lang.pick("\nAuto-sync ","\nالمزامنة التلقائية  ") + (wePaused ? Lang.pick("paused temporarily","موقوفة مؤقتًا") : Lang.pick("running normally","تعمل كالمعتاد"));
-   } else {
+   } else if (tipPrefs.getBoolean("we_paused_sync", false)) {
     TipsEngine.setAutoSyncPaused(c, false);
+    PerfMonitor.recordSettingsWrite();
    }
 
    extraLines+=Extras.apply(c,tier);Managed.sync(c);
-   boolean pending = Extras.pending(p)||TipsEngine.prefs(c).getBoolean("we_paused_sync",false)||TipsEngine.prefs(c).getBoolean("we_low_power",false)||p.contains("base_" + SCREEN_OFF_TIMEOUT) || p.contains("base_" + SCREEN_BRIGHTNESS);
+   boolean pending = Extras.pending(p)||tipPrefs.getBoolean("we_paused_sync",false)||tipPrefs.getBoolean("we_low_power",false)||p.contains("base_" + SCREEN_OFF_TIMEOUT) || p.contains("base_" + SCREEN_BRIGHTNESS);
    if (ending && !pending) {
     p.edit().clear().apply();
-    PulseWidget.updateAll(c);
+    PulseWidget.updateAll(c, b);
+    PerfMonitor.recordBgDurationMs((System.nanoTime() - runStartNs) / 1_000_000L);
     return;
    }
    String hzTag = profile.keep120Hz ? Lang.pick(" • 120Hz kept"," • 120Hz محفوظ") : "";
    String autoTag = autoModeOn ? Lang.pick(" • auto"," • تلقائي") : "";
    String title = ending ? Lang.pick("Restore incomplete","الاسترجاع غير مكتمل") : (profile.label + hzTag + autoTag);
-   p.edit()
-    .putInt("tier", tier)
-    .putString("reason", reason)
-    .putString("status", title + Lang.pick("\nReason: ","\nالسبب: ") + reason + Lang.pick("\nScreen timeout ","\nمهلة الشاشة  ") + timeout + Lang.pick("\nManual brightness ","\nالسطوع اليدوي  ") + light + extraLines)
-    .apply();
+   String newStatus = title + Lang.pick("\nReason: ","\nالسبب: ") + reason + Lang.pick("\nScreen timeout ","\nمهلة الشاشة  ") + timeout + Lang.pick("\nManual brightness ","\nالسطوع اليدوي  ") + light + extraLines;
+   if (p.getInt("tier", -1) != tier || !reason.equals(p.getString("reason", null)) || !newStatus.equals(p.getString("status", null))) {
+    p.edit()
+     .putInt("tier", tier)
+     .putString("reason", reason)
+     .putString("status", newStatus)
+     .apply();
+   }
   } catch (RuntimeException ex) {
+   PerfMonitor.recordOptimizationFailed();
    p.edit().putString("status", Lang.pick("Couldn't update some settings. Check system permission.","تعذّر تعديل بعض الإعدادات. راجع إذن النظام.")).apply();
   }
-  PulseWidget.updateAll(c);
+  PulseWidget.updateAll(c, b);
+  PerfMonitor.recordBgDurationMs((System.nanoTime() - runStartNs) / 1_000_000L);
  }
 }

@@ -26,7 +26,19 @@ public class BootReceiver extends BroadcastReceiver {
    }
    p.edit().remove("last_idle_attempt").apply();Saver.state(c).edit().remove("off_since").apply();
    if (Saver.active(c)) {
-    Saver.run(c, false);
+    final PendingResult pending = goAsync();
+    final Context app = c.getApplicationContext();
+    Thread t = new Thread(() -> {
+     try {
+      Saver.run(app, false);
+     } catch (RuntimeException ex) {
+      android.util.Log.e("PulseK", "Boot saver resume failed", ex);
+     } finally {
+      pending.finish();
+     }
+    }, "PulseBootResume");
+    t.setDaemon(true);
+    t.start();
    }
   } catch (RuntimeException ex) {
    android.util.Log.e("PulseK", "Boot resume failed", ex);

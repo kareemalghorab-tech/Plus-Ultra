@@ -19,6 +19,10 @@ class Notifier {
  }
 
  static void check(Context c, BatteryInfo.Snapshot snap, double recent, double forecast, List<Model.Point> rows) {
+  check(c, snap, recent, forecast, rows, null);
+ }
+
+ static void check(Context c, BatteryInfo.Snapshot snap, double recent, double forecast, List<Model.Point> rows, Model.HourlyStats precomputedHp) {
   if (!enabled(c) || snap == null) return;
   SharedPreferences sp = c.getSharedPreferences("alerts_state", 0);
   long now = System.currentTimeMillis();
@@ -30,7 +34,7 @@ class Notifier {
      Lang.pick("Reddit battery-care tip: unplugging at 80%–85% reduces cell stress and extends lifespan.","توصية Reddit لحماية البطارية: فصل الشاحن عند 80%–85% يقلل إجهاد الخلية ويطيل عمرها."));
     sp.edit().putBoolean("sent_80", true).apply();
    }
-  } else if (snap.level >= 0 && snap.level <= 75) {
+  } else if (snap.level >= 0 && snap.level <= 75 && sp.contains("sent_80")) {
    sp.edit().remove("sent_80").apply();
   }
 
@@ -52,10 +56,10 @@ class Notifier {
   }
 
   // 4) Measured peak-hour heads-up
-  if (!snap.isChargingOrFull() && rows != null && !rows.isEmpty()
+  if (!snap.isChargingOrFull() && (precomputedHp != null || (rows != null && !rows.isEmpty()))
       && now - sp.getLong("last_peak", 0) > PEAK_COOLDOWN_MS) {
    int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-   Model.HourlyStats hp = Model.hourlyProfile(rows);
+   Model.HourlyStats hp = precomputedHp != null ? precomputedHp : Model.hourlyProfile(rows);
    if (hp.counts[hour] >= 3 && hp.avgRates[hour] >= 8.5 && snap.saver == 0) {
     post(c, 44, Lang.pick("Typical peak drain hour","ساعة ذروة استهلاك معتادة"),
      String.format(Locale.US, Lang.pick("Drain usually rises at %02d:00 to %.1f pp/h. Consider enabling Saver.","عادةً يرتفع السحب في الساعة %02d:00 إلى %.1f نقطة/س. فكّر في تفعيل التوفير."), hour, hp.avgRates[hour]));
@@ -68,7 +72,7 @@ class Notifier {
   try {
    NotificationManager nm = c.getSystemService(NotificationManager.class);
    if (nm == null) return;
-   if (Build.VERSION.SDK_INT >= 26) {
+   if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null) {
     nm.createNotificationChannel(new NotificationChannel(CHANNEL, Lang.pick("Smart battery alerts","تنبيهات البطارية الذكية"), NotificationManager.IMPORTANCE_DEFAULT));
    }
    PendingIntent open = PendingIntent.getActivity(c, id, new Intent(c, Main.class), PendingIntent.FLAG_IMMUTABLE);
