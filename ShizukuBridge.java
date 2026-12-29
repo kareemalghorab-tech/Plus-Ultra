@@ -101,7 +101,7 @@ class ShizukuBridge {
   CommandCache.ExecutionResult<CmdResult> er = CACHE.execute(line, bypassCache, backoffFallback, () -> {
    PerfMonitor.recordShizukuCall();
    if (isStats) PerfMonitor.recordBatteryStatsCollection();
-   return runCmd(c, cmd, fallback);
+   return runCmdResolved(c, cmd, shizukuReady, dumpReady);
   });
 
   CmdResult r = er.value != null ? er.value : backoffFallback;
@@ -123,11 +123,16 @@ class ShizukuBridge {
   return r;
  }
  static CmdResult runCmd(Context c, String[] cmd, boolean allowDumpFallback) {
-  if (!CACHE.isTransportInBackoff() && isAlive() && hasShizukuPermission(c)) {
+  boolean shizukuReady = !CACHE.isTransportInBackoff() && hasShizukuPermission(c);
+  boolean dumpReady = allowDumpFallback && hasDumpPermission(c);
+  return runCmdResolved(c, cmd, shizukuReady, dumpReady);
+ }
+ private static CmdResult runCmdResolved(Context c, String[] cmd, boolean shizukuReady, boolean dumpReady) {
+  if (shizukuReady) {
    CmdResult r = execViaShizuku(cmd);
-   if (r.ok || !allowDumpFallback) return r;
+   if (r.ok || !dumpReady) return r;
   }
-  if (allowDumpFallback && hasDumpPermission(c)) {
+  if (dumpReady) {
    return execLocal(cmd);
   }
   return new CmdResult(false, -1, "", "none");

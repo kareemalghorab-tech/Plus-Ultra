@@ -69,6 +69,7 @@ final class CommandCache<V> {
 
  private static final class InFlight<V> {
   final CompletableFuture<V> future = new CompletableFuture<>();
+  boolean invalidated = false; // Guarded by lock
  }
 
  private final Object lock = new Object();
@@ -157,6 +158,8 @@ final class CommandCache<V> {
   if (key == null) return;
   synchronized (lock) {
    cache.remove(key);
+   InFlight<V> f = inFlight.remove(key);
+   if (f != null) f.invalidated = true;
   }
  }
 
@@ -167,12 +170,22 @@ final class CommandCache<V> {
    while (it.hasNext()) {
     if (it.next().startsWith(prefix)) it.remove();
    }
+   Iterator<Map.Entry<String, InFlight<V>>> fit = inFlight.entrySet().iterator();
+   while (fit.hasNext()) {
+    Map.Entry<String, InFlight<V>> e = fit.next();
+    if (e.getKey().startsWith(prefix)) {
+     e.getValue().invalidated = true;
+     fit.remove();
+    }
+   }
   }
  }
 
  void invalidateAll() {
   synchronized (lock) {
    cache.clear();
+   for (InFlight<V> f : inFlight.values()) f.invalidated = true;
+   inFlight.clear();
   }
  }
 
@@ -188,16 +201,22 @@ final class CommandCache<V> {
   synchronized (lock) { return cache.size(); }
  }
 
+ int inFlightSize() {
+  synchronized (lock) { return inFlight.size(); }
+ }
+
  /**
   * Executes a command through cache + in-flight dedup + backoff.
   * Returns {@code backoffFallback} immediately when in failure backoff.
+  * Guarantees invalidated in-flight executions cannot poison the cache,
+  * replace newer flights, or attract post-invalidation callers.
   */
  ExecutionResult<V> execute(String key, boolean bypassCache, V backoffFallback, Callable<V> runner) {
   long ttl = ttlForCommand(key);
   long now = clock.nowMs();
   boolean cacheable = ttl > 0L;
 
-  // Mutating commands always bypass cache and invalidate related reads.
+  // Mutating commands always bypass cache and invalidate related reads & in-flight flights.
   String invKey = invalidationKeyFor(key);
   if (!cacheable) {
    if (invKey != null) invalidate(invKey);
@@ -223,15 +242,21 @@ final class CommandCache<V> {
      }
      cache.remove(key); // Never return stale entries as fresh.
     }
-   }
 
-   BackoffState bs = backoffs.get(key);
-   if (!bypassCache && bs != null && now < bs.blockedUntilMs) {
-    return new ExecutionResult<>(backoffFallback, false, false, true);
-   }
+    BackoffState bs = backoffs.get(key);
+    if (bs != null && now < bs.blockedUntilMs) {
+     return new ExecutionResult<>(backoffFallback, false, false, true);
+    }
 
-   existingFlight = inFlight.get(key);
-   if (existingFlight == null) {
+    existingFlight = inFlight.get(key);
+    if (existingFlight == null) {
+     ownFlight = new InFlight<>();
+     inFlight.put(key, ownFlight);
+    }
+   } else {
+    // Explicit bypass supersedes any earlier in-flight execution so it cannot write stale data.
+    InFlight<V> prev = inFlight.get(key);
+    if (prev != null) prev.invalidated = true;
     ownFlight = new InFlight<>();
     inFlight.put(key, ownFlight);
    }
@@ -256,15 +281,19 @@ final class CommandCache<V> {
    long doneNow = clock.nowMs();
    boolean ok = result != null && probe.isSuccess(result);
    synchronized (lock) {
-    inFlight.remove(key);
-    if (ok) {
-     backoffs.remove(key);
-     evictIfFullLocked(doneNow);
-     cache.put(key, new CacheEntry<>(result, doneNow, ttl));
-    } else {
-     BackoffState bs = backoffs.computeIfAbsent(key, k -> new BackoffState());
-     bs.consecutiveFailures++;
-     bs.blockedUntilMs = doneNow + computeBackoffMs(bs.consecutiveFailures);
+    if (inFlight.get(key) == ownFlight) {
+     inFlight.remove(key);
+    }
+    if (!ownFlight.invalidated) {
+     if (ok) {
+      backoffs.remove(key);
+      evictIfFullLocked(doneNow);
+      cache.put(key, new CacheEntry<>(result, doneNow, ttl));
+     } else {
+      BackoffState bs = backoffs.computeIfAbsent(key, k -> new BackoffState());
+      bs.consecutiveFailures++;
+      bs.blockedUntilMs = doneNow + computeBackoffMs(bs.consecutiveFailures);
+     }
     }
    }
    ownFlight.future.complete(result);

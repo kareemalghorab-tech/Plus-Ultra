@@ -342,6 +342,7 @@ public class Main extends Activity {
   boolean chargeDetected = oldCounter > 0 && snap.chargeCounterUah > 0
    && snap.chargeCounterUah > oldCounter + CHARGE_RISE_UAH;
   if (chargeDetected) {
+   ShizukuBridge.invalidateBatteryStats();
    saveBaseline(e, snap, now).remove("last").remove("predict").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
@@ -474,24 +475,32 @@ public class Main extends Activity {
       sinceAct,
       conf
      ));
-     PerfMonitor.recordScheduleIntervalMin(plan.intervalMin);
-     Saver.scanIfDue(this, plan.allowIdleScan);
+     Saver.scanIfDue(this, plan.allowIdleScan, snap);
      if(active!=params)return;
-     Saver.run(this,false);
+     Saver.run(this, false, snap);
+     if(active!=params)return;
      if(daily.getBoolean("enabled",false)){
-      int curPeriodMin=daily.getInt("adaptive_interval_min",30);
-      if(AdaptiveScheduler.shouldReschedule(curPeriodMin,plan.intervalMin)){
-       JobScheduler jobs=getSystemService(JobScheduler.class);
-       if(jobs!=null){
+      JobScheduler jobs=getSystemService(JobScheduler.class);
+      if(jobs!=null){
+       JobInfo pending=jobs.getPendingJob(JOB_ID);
+       int persistedMin=daily.getInt("adaptive_interval_min",0);
+       int actualMin=AdaptiveScheduler.effectiveIntervalMin(pending!=null,pending!=null?pending.getIntervalMillis():-1L,persistedMin);
+       if(AdaptiveScheduler.shouldReschedule(actualMin,plan.intervalMin)){
         JobInfo j=new JobInfo.Builder(JOB_ID,new ComponentName(this,Sampler.class))
          .setPeriodic(plan.intervalMs)
          .setPersisted(true)
          .build();
         if(jobs.schedule(j)==JobScheduler.RESULT_SUCCESS){
-         daily.edit().putInt("adaptive_interval_min",plan.intervalMin).apply();
+         actualMin=plan.intervalMin;
+         if(persistedMin!=actualMin)daily.edit().putInt("adaptive_interval_min",actualMin).apply();
         }
+       }else if(actualMin>0&&persistedMin!=actualMin){
+        daily.edit().putInt("adaptive_interval_min",actualMin).apply();
        }
+       if(actualMin>0)PerfMonitor.recordScheduleIntervalMin(actualMin);
       }
+     }else if(daily.contains("adaptive_interval_min")){
+      daily.edit().remove("adaptive_interval_min").apply();
      }
      long sinceDigest=now-daily.getLong("digest_time",0);
      if(AdaptiveScheduler.shouldRunDailyDigest(snap.screenOn==1,snap.isChargingOrFull(),plan.deferNonEssential,sinceDigest)){
@@ -768,14 +777,16 @@ public class Main extends Activity {
   JobScheduler jobs = getSystemService(JobScheduler.class);
   if (p.getBoolean("enabled", false)) {
    if (jobs != null) jobs.cancel(JOB_ID);
-   p.edit().putBoolean("enabled", false).remove("level").remove("last").remove("predict").remove("counter").remove("minutes").apply();
+   p.edit().putBoolean("enabled", false).remove("level").remove("last").remove("predict").remove("counter").remove("minutes").remove("adaptive_interval_min").apply();
+   PerfMonitor.recordScheduleIntervalMin(AdaptiveScheduler.INTERVAL_MIN_ACTIVE);
   } else {
    JobInfo j = new JobInfo.Builder(JOB_ID, new ComponentName(this, Sampler.class))
     .setPeriodic(1800000L)
     .setPersisted(true)
     .build();
    if (jobs != null && jobs.schedule(j) == JobScheduler.RESULT_SUCCESS) {
-    p.edit().putBoolean("enabled", true).apply();
+    p.edit().putBoolean("enabled", true).putInt("adaptive_interval_min", AdaptiveScheduler.INTERVAL_MIN_ACTIVE).apply();
+    PerfMonitor.recordScheduleIntervalMin(AdaptiveScheduler.INTERVAL_MIN_ACTIVE);
    } else {
     msg(Lang.pick("Failed to schedule sampling","تعذّرت جدولة القياس"));
    }

@@ -16,13 +16,27 @@ public class BootReceiver extends BroadcastReceiver {
    SharedPreferences p = Main.prefs(c);
    if (p.getBoolean("enabled", false)) {
     JobScheduler jobs = c.getSystemService(JobScheduler.class);
-    if (jobs != null && jobs.getPendingJob(27) == null) {
-     JobInfo j = new JobInfo.Builder(27, new ComponentName(c, Main.Sampler.class))
-      .setPeriodic(1800000L)
-      .setPersisted(true)
-      .build();
-     jobs.schedule(j);
+    if (jobs != null) {
+     JobInfo pending = jobs.getPendingJob(27);
+     if (pending == null) {
+      JobInfo j = new JobInfo.Builder(27, new ComponentName(c, Main.Sampler.class))
+       .setPeriodic(1800000L)
+       .setPersisted(true)
+       .build();
+      if (jobs.schedule(j) == JobScheduler.RESULT_SUCCESS) {
+       p.edit().putInt("adaptive_interval_min", AdaptiveScheduler.INTERVAL_MIN_ACTIVE).apply();
+       PerfMonitor.recordScheduleIntervalMin(AdaptiveScheduler.INTERVAL_MIN_ACTIVE);
+      }
+     } else {
+      int actualMin = AdaptiveScheduler.effectiveIntervalMin(true, pending.getIntervalMillis(), p.getInt("adaptive_interval_min", 0));
+      if (actualMin > 0 && p.getInt("adaptive_interval_min", -1) != actualMin) {
+       p.edit().putInt("adaptive_interval_min", actualMin).apply();
+      }
+      if (actualMin > 0) PerfMonitor.recordScheduleIntervalMin(actualMin);
+     }
     }
+   } else if (p.contains("adaptive_interval_min")) {
+    p.edit().remove("adaptive_interval_min").apply();
    }
    p.edit().remove("last_idle_attempt").apply();Saver.state(c).edit().remove("off_since").apply();
    if (Saver.active(c)) {

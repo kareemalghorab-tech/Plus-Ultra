@@ -67,18 +67,21 @@ class Saver {
    &&(mode==PowerMode.ADAPTIVE_IDLE||(mode==PowerMode.AI_AUTOPILOT&&data.getInt("autopilot_level",1)==3));
  }
  static void scanIfDue(Context c){
-  scanIfDue(c, true);
+  scanIfDue(c, true, null);
  }
  static void scanIfDue(Context c, boolean allowBySchedule){
+  scanIfDue(c, allowBySchedule, null);
+ }
+ static void scanIfDue(Context c, boolean allowBySchedule, BatteryInfo.Snapshot preloaded){
   if(!allowBySchedule||!scanEnabled(c)||!scanning.compareAndSet(false,true))return;
   try{
-   BatteryInfo.Snapshot b=BatteryInfo.read(c);
+   BatteryInfo.Snapshot b=preloaded!=null?preloaded:BatteryInfo.read(c);
    if(b.screenOn!=0||b.level<=15||b.isChargingOrFull()||b.thermalStatus>=2)return;
    long now=android.os.SystemClock.elapsedRealtime();
    SharedPreferences p=Main.prefs(c);
    long last=Math.max(statsTime,p.getLong("last_idle_attempt",-1L));
    if(last>0&&now>=last&&now-last<45*60000L)return;
-   if(!ShizukuBridge.hasDumpPermission(c)&&!(ShizukuBridge.isAlive()&&ShizukuBridge.hasShizukuPermission(c)))return;
+   if(!ShizukuBridge.hasDumpPermission(c)&&!ShizukuBridge.hasShizukuPermission(c))return;
    p.edit().putLong("last_idle_attempt",now).apply();
    ShizukuBridge.CmdResult cmd=ShizukuBridge.exec(c,new String[]{"dumpsys","batterystats","--charged"},true);
    if(cmd.ok&&scanEnabled(c))setCachedStats(BatteryStatsParser.parse(cmd.output,c.getPackageName()));
@@ -148,10 +151,14 @@ class Saver {
  }
 
  static synchronized void run(Context c, boolean stop) {
+  run(c, stop, null);
+ }
+
+ static synchronized void run(Context c, boolean stop, BatteryInfo.Snapshot preloaded) {
   long runStartNs = System.nanoTime();
   PerfMonitor.recordOptimizationRun();
   SharedPreferences p = state(c);
-  BatteryInfo.Snapshot b = BatteryInfo.read(c);
+  BatteryInfo.Snapshot b = preloaded != null ? preloaded : BatteryInfo.read(c);
   int chgFlag = b.isChargingOrFull() ? 1 : 0;
   if (lastChargingFlag != -1 && lastChargingFlag != chgFlag) {
    ShizukuBridge.invalidateBatteryStats();
@@ -182,7 +189,7 @@ class Saver {
   }
 
   // Evaluate active Adaptive AI actions only when there is actually an applied action (PERF-05)
-  if(isActive&&!stop&&!paused&&rows!=null&&!rows.isEmpty()&&hasActiveAiActions(c)&&checking.compareAndSet(false,true)){
+  if(isActive&&!stop&&!paused&&rows!=null&&!rows.isEmpty()&&!checking.get()&&hasActiveAiActions(c)&&checking.compareAndSet(false,true)){
    final List<Model.Point> snapshot=rows;
    Context app=c.getApplicationContext();
    Thread reviewThread=new Thread(()->{try{evaluateAiRollbacks(app,snapshot);}finally{checking.set(false);}},"PulseReview");

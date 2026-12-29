@@ -119,6 +119,19 @@ final class AdaptiveScheduler {
  }
 
  /**
+  * Reconciles the OS JobScheduler pending job interval against persisted prefs.
+  * Returns 0 when the job is missing (forcing reschedule), otherwise prefers the
+  * actual OS interval so external toggles/reboots never leave stale state.
+  */
+ static int effectiveIntervalMin(boolean pendingExists, long pendingIntervalMs, int persistedIntervalMin) {
+  if (!pendingExists) return 0;
+  if (pendingIntervalMs > 0L) {
+   return Math.max(15, (int) Math.round(pendingIntervalMs / 60_000.0));
+  }
+  return persistedIntervalMin > 0 ? persistedIntervalMin : 0;
+ }
+
+ /**
   * Defers non-essential daily digest generation during deep idle so the app
   * avoids waking the device purely for summary formatting.
   */

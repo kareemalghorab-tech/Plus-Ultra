@@ -59,6 +59,12 @@ public class Phase2AndroidTest {
   ok(AdaptiveScheduler.shouldReschedule(p2.intervalMin, p3.intervalMin), "45->90 reschedules");
   ok(AdaptiveScheduler.shouldReschedule(p3.intervalMin, p4.intervalMin), "90->120 reschedules");
   ok(AdaptiveScheduler.shouldReschedule(p4.intervalMin, p5.intervalMin), "120->30 reschedules");
+
+  // Reconciling OS JobScheduler interval against stale persisted pref
+  ok(AdaptiveScheduler.effectiveIntervalMin(false, 90 * 60_000L, 90) == 0, "missing OS job returns 0 to heal");
+  ok(AdaptiveScheduler.effectiveIntervalMin(true, 30 * 60_000L, 120) == 30, "actual OS 30m overrides stale 120m pref");
+  ok(AdaptiveScheduler.shouldReschedule(AdaptiveScheduler.effectiveIntervalMin(true, 30 * 60_000L, 120), 120),
+   "reconciled state detects 30m -> 120m reschedule");
  }
 
  private static void testShizukuDisconnectBackoffRecovery() {

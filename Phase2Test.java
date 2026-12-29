@@ -24,9 +24,11 @@ public class Phase2Test {
 
  public static void main(String[] args) throws Exception {
   testAdaptiveScheduler();
+  testAdaptiveSchedulerStateConsistency();
   testCommandCacheTtlAndInvalidation();
   testCommandCacheBackoffAndRecovery();
   testCommandCacheConcurrentDedup();
+  testCommandCacheInFlightInvalidationRace();
   testPerfMonitorMetricsAndFormatting();
   System.out.println("Phase2Test OK (" + passed + " checks)");
  }
@@ -326,5 +328,123 @@ public class Phase2Test {
   ok(summary.contains(Lang.pick("No battery savings are inferred", "لا تُستنتج أي نسبة توفير بطارية")), "summary disclaims fabricated savings");
   PerfMonitor.reset();
   ok(PerfMonitor.snapshot().sampleAttempts == 0, "reset clears counters");
+ }
+
+ private static void testAdaptiveSchedulerStateConsistency() {
+  // Missing OS job must return 0 and force reschedule even with stale persisted interval
+  int missing = AdaptiveScheduler.effectiveIntervalMin(false, 90 * 60_000L, 90);
+  ok(missing == 0, "missing pending job returns 0");
+  ok(AdaptiveScheduler.shouldReschedule(missing, AdaptiveScheduler.INTERVAL_DEEP_IDLE_STABLE),
+   "missing pending job forces reschedule");
+
+  // OS JobScheduler interval wins over stale SharedPreferences (e.g. after toggle/reboot/tile)
+  int afterReset = AdaptiveScheduler.effectiveIntervalMin(true, 30 * 60_000L, 90);
+  ok(afterReset == 30, "OS interval 30m overrides stale persisted 90m");
+  ok(AdaptiveScheduler.shouldReschedule(afterReset, 90),
+   "reschedule fires when OS has 30m despite stale persisted 90m");
+
+  // Sub-15m interval clamped to JobScheduler minimum
+  ok(AdaptiveScheduler.effectiveIntervalMin(true, 5 * 60_000L, 60) == 15,
+   "sub-15m pending interval clamped to 15m");
+
+  // Unknown pendingIntervalMs falls back to persisted interval
+  ok(AdaptiveScheduler.effectiveIntervalMin(true, 0L, 60) == 60,
+   "unknown pending ms falls back to persisted 60m");
+  ok(AdaptiveScheduler.effectiveIntervalMin(true, -1L, 0) == 0,
+   "unknown pending ms and unset persisted returns 0");
+ }
+
+ private static void testCommandCacheInFlightInvalidationRace() throws Exception {
+  AtomicLong now = new AtomicLong(10_000L);
+  CommandCache<String> cache = new CommandCache<>(now::get, v -> v != null && v.startsWith("OK:"), 16);
+  ExecutorService pool = Executors.newFixedThreadPool(4);
+  try {
+   // 1) invalidatePrefix while Flight A is running; Flight B starts fresh and finishes BEFORE Flight A
+   CountDownLatch aEntered = new CountDownLatch(1);
+   CountDownLatch aRelease = new CountDownLatch(1);
+   Future<CommandCache.ExecutionResult<String>> fA = pool.submit(() ->
+    cache.execute("dumpsys batterystats --charged", false, "BACKOFF", () -> {
+     aEntered.countDown();
+     aRelease.await(5, TimeUnit.SECONDS);
+     return "OK:stale-A";
+    }));
+   ok(aEntered.await(5, TimeUnit.SECONDS), "flight A entered");
+   ok(cache.inFlightSize() == 1, "flight A registered inFlight");
+
+   // Charging transition invalidates batterystats while Flight A is mid-execution
+   cache.invalidatePrefix("dumpsys batterystats");
+   ok(cache.inFlightSize() == 0 && cache.cacheSize() == 0, "invalidatePrefix clears cache and inFlight");
+
+   // Post-invalidation Flight B must NOT join stale Flight A
+   CommandCache.ExecutionResult<String> rB = cache.execute("dumpsys batterystats --charged", false, "BACKOFF", () -> "OK:fresh-B");
+   ok(!rB.deduped && "OK:fresh-B".equals(rB.value), "post-invalidation caller runs fresh instead of joining stale flight A");
+
+   // Now stale Flight A finishes AFTER Flight B cached OK:fresh-B
+   aRelease.countDown();
+   CommandCache.ExecutionResult<String> rA = fA.get(5, TimeUnit.SECONDS);
+   ok("OK:stale-A".equals(rA.value), "flight A completes without hanging");
+
+   // Cache must still hold OK:fresh-B (never poisoned by stale Flight A)
+   CommandCache.ExecutionResult<String> check = cache.execute("dumpsys batterystats --charged", false, "BACKOFF", () -> "OK:unexpected");
+   ok(check.fromCache && "OK:fresh-B".equals(check.value), "stale flight A did not overwrite fresh cached B");
+
+   // 2) invalidateAll during failing in-flight call must not cache or poison backoff
+   CountDownLatch fEntered = new CountDownLatch(1);
+   CountDownLatch fRelease = new CountDownLatch(1);
+   Future<CommandCache.ExecutionResult<String>> fFail = pool.submit(() ->
+    cache.execute("dumpsys power", false, "BACKOFF", () -> {
+     fEntered.countDown();
+     fRelease.await(5, TimeUnit.SECONDS);
+     return "ERR:obsolete";
+    }));
+   ok(fEntered.await(5, TimeUnit.SECONDS), "failing flight entered");
+   cache.invalidateAll();
+   fRelease.countDown();
+   fFail.get(5, TimeUnit.SECONDS);
+   ok(!cache.isCommandInBackoff("dumpsys power"), "invalidated failing flight does not arm backoff");
+   ok(cache.cacheSize() == 0 && cache.inFlightSize() == 0, "invalidateAll leaves cache and inFlight clean");
+
+   // 3) Mutating am set-standby-bucket while am get-standby-bucket is in flight
+   CountDownLatch gEntered = new CountDownLatch(1);
+   CountDownLatch gRelease = new CountDownLatch(1);
+   Future<CommandCache.ExecutionResult<String>> fGet = pool.submit(() ->
+    cache.execute("am get-standby-bucket com.demo", false, "BACKOFF", () -> {
+     gEntered.countDown();
+     gRelease.await(5, TimeUnit.SECONDS);
+     return "OK:active-stale";
+    }));
+   ok(gEntered.await(5, TimeUnit.SECONDS), "get-standby flight entered");
+   CommandCache.ExecutionResult<String> rSet = cache.execute("am set-standby-bucket com.demo rare", false, "BACKOFF", () -> "OK:set");
+   ok(!rSet.fromCache && "OK:set".equals(rSet.value), "mutating set-standby-bucket succeeds");
+   gRelease.countDown();
+   fGet.get(5, TimeUnit.SECONDS);
+   ok(cache.cacheSize() == 0, "pre-mutation in-flight read did not poison cache");
+   AtomicInteger afterMutRuns = new AtomicInteger();
+   CommandCache.ExecutionResult<String> afterMut = cache.execute("am get-standby-bucket com.demo", false, "BACKOFF", () -> {
+    afterMutRuns.incrementAndGet();
+    return "OK:rare";
+   });
+   ok(!afterMut.fromCache && afterMutRuns.get() == 1 && "OK:rare".equals(afterMut.value),
+    "read after mutation fetches fresh rare bucket");
+
+   // 4) bypassCache supersedes older in-flight execution so older flight cannot overwrite cache
+   CountDownLatch oldEntered = new CountDownLatch(1);
+   CountDownLatch oldRelease = new CountDownLatch(1);
+   Future<CommandCache.ExecutionResult<String>> fOld = pool.submit(() ->
+    cache.execute("dumpsys battery", false, "BACKOFF", () -> {
+     oldEntered.countDown();
+     oldRelease.await(5, TimeUnit.SECONDS);
+     return "OK:old";
+    }));
+   ok(oldEntered.await(5, TimeUnit.SECONDS), "old flight entered");
+   CommandCache.ExecutionResult<String> rBypass = cache.execute("dumpsys battery", true, "BACKOFF", () -> "OK:bypass-new");
+   ok(!rBypass.deduped && "OK:bypass-new".equals(rBypass.value), "bypassCache executes fresh without joining older flight");
+   oldRelease.countDown();
+   fOld.get(5, TimeUnit.SECONDS);
+   CommandCache.ExecutionResult<String> postBypass = cache.execute("dumpsys battery", false, "BACKOFF", () -> "OK:unexpected");
+   ok(postBypass.fromCache && "OK:bypass-new".equals(postBypass.value), "superseded older flight did not overwrite bypassCache result");
+  } finally {
+   pool.shutdownNow();
+  }
  }
 }
