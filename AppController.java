@@ -487,10 +487,48 @@ class AppController {
   });
  }
 
+ private static void recordDecision(Context c, String pkg, int uid, String actionType,
+                                    String prevState, String newState, String code, boolean verified) {
+  if (c == null) return;
+  try {
+   long now = System.currentTimeMillis();
+   String cleanCode = FeedbackEngine.sanitizeReasonCode(code);
+   if (cleanCode.isEmpty()) cleanCode = FeedbackEngine.ACTION_NON_INTERVENTION.equals(actionType) ? "observe_only" : "other";
+   String key = FeedbackEngine.buildEventKey(pkg == null ? "" : pkg, uid, now, actionType, cleanCode + ":" + (now % 1000L));
+   Store.get(c.getApplicationContext()).insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+    key, now, pkg == null ? "" : pkg, uid, actionType,
+    prevState == null ? "" : prevState, newState == null ? "" : newState,
+    cleanCode, verified ? "high" : "insufficient",
+    "", cleanCode,
+    FeedbackEngine.ACTION_APPLY.equals(actionType) ? FeedbackEngine.OUTCOME_PENDING
+     : (FeedbackEngine.ACTION_UNDO.equals(actionType) || FeedbackEngine.ACTION_ROLLBACK.equals(actionType) ? FeedbackEngine.OUTCOME_ROLLED_BACK
+     : FeedbackEngine.OUTCOME_UNKNOWN),
+    FeedbackEngine.ACTION_ROLLBACK.equals(actionType) ? FeedbackEngine.RB_DONE : FeedbackEngine.RB_NONE,
+    cleanCode, verified
+   ));
+  } catch (RuntimeException ignored) {}
+ }
+
  /** Strict Phase 3D apply entrypoint using full GateInput, fresh reads, and pre-write ownership. */
  static AppControlEngine.MutationOutcome applyControlled(Context c, AppControlEngine.GateInput in, String expectedBucket) {
   synchronized (MUTATION_LOCK) {
-   return newCoordinator(c).apply(in, expectedBucket);
+   AppControlEngine.MutationOutcome out = newCoordinator(c).apply(in, expectedBucket);
+   String pkg = in != null ? in.pkg : "";
+   int uid = (out.record != null && out.record.uid > 0) ? out.record.uid : (in != null ? in.currentUid : -1);
+   String prev = out.record != null ? out.record.prevBucket : (expectedBucket != null ? expectedBucket : "");
+   String target = out.record != null ? out.record.targetBucket : "";
+   if (out.ok) {
+    if (in != null && in.requestedLevel <= AppControlEngine.LEVEL_RECOMMEND) {
+     recordDecision(c, pkg, uid, FeedbackEngine.ACTION_NON_INTERVENTION, prev, prev, out.code, true);
+    }
+    // Note: callers (Main.runAdaptiveAiPlan / Preview L2 / Preview L3) also insert detailed ACTION_APPLY rows.
+   } else {
+    boolean isFail = "ownership_persist_failed".equals(out.code) || "write_failed".equals(out.code)
+     || "verify_failed".equals(out.code) || "verify_pending".equals(out.code);
+    recordDecision(c, pkg, uid, isFail ? FeedbackEngine.ACTION_FAIL : FeedbackEngine.ACTION_SKIP,
+     prev, target, out.code, false);
+   }
+   return out;
   }
  }
 
@@ -540,9 +578,16 @@ class AppController {
    AppControlEngine.OwnershipRecord existing = loadOwnership(c, pkg);
    if (existing == null || !AppControlEngine.isValidAppUid(existing.uid)) {
     DiagLog.record(c.getApplicationContext(), "appctl", "restore_deny " + pkg, false, -1, "no_verified_ownership");
+    recordDecision(c, pkg, -1, FeedbackEngine.ACTION_SKIP, "", prevBucket, "no_baseline", false);
     return false;
    }
-   return newCoordinator(c).rollback(pkg, "restore").ok;
+   AppControlEngine.MutationOutcome rb = newCoordinator(c).rollback(pkg, "restore");
+   if (!rb.ok) {
+    String aType = "manual_conflict".equals(rb.code) ? FeedbackEngine.ACTION_MANUAL_CONFLICT
+     : ("identity_mismatch".equals(rb.code) ? FeedbackEngine.ACTION_IDENTITY_MISMATCH : FeedbackEngine.ACTION_FAIL);
+    recordDecision(c, pkg, existing.uid, aType, existing.targetBucket, prevBucket, rb.code, false);
+   }
+   return rb.ok;
   }
  }
 
@@ -647,7 +692,7 @@ class AppController {
  /** Activates Emergency Stop and restores all owned unchanged leases (call off UI thread). */
  static AppControlEngine.RecoveryReport disableAndRestoreOwned(Context c) {
   Main.prefs(c).edit().putBoolean("autopilot_stop", true).commit();
-  Saver.resetEvidence();
+  Saver.resetEvidence(c);
   return reconcileActiveLeases(c);
  }
 

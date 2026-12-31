@@ -10,6 +10,8 @@ import java.util.*;
 class IdleAnalyzer {
  /** Minimum screen-off observation window required before emitting any idle warning. */
  static final long MIN_SCREEN_OFF_EVIDENCE_MS = 15 * 60_000L;
+ /** Small tolerance for Samsung dumpsys rounding between realtime/uptime/screen-off totals. */
+ static final long ROUNDING_TOLERANCE_MS = 2_000L;
 
  static class DozeState {
   String deepState = "UNKNOWN";
@@ -25,14 +27,16 @@ class IdleAnalyzer {
   final long totalMs;
   final long cpuAwakeMs;
   final long deepSleepMs;
-  final double deepSleepPct; // -1 if unavailable (overall window)
+  final double deepSleepPct; // -1 if unavailable/invalid (overall window)
   final long screenOffMs;
   final long screenOffAwakeMs;
-  final double screenOffSleepPct; // -1 if unavailable
+  final double screenOffSleepPct; // -1 if unavailable/invalid
+  final boolean screenOffDurationValid; // true whenever screenOffMs is finite & valid, even if CPU missing
   final boolean screenOffAdequate; // true only when screenOffMs >= MIN_SCREEN_OFF_EVIDENCE_MS and valid awake time
   final boolean idleWarning;       // true ONLY when screenOffAdequate && screenOffSleepPct < 70.0
   final double wakeupsPerHr; // -1 if unavailable
   final String verdict; // "strong", "suspected", "unknown"
+  final String reasonCode; // explicit status code for UI/exports
   final String summaryAr;
   final String overallNote;
 
@@ -40,13 +44,23 @@ class IdleAnalyzer {
              long screenOffMs, long screenOffAwakeMs, double screenOffSleepPct,
              double wakeupsPerHr, String verdict, String summaryAr) {
    this(totalMs, cpuAwakeMs, deepSleepMs, deepSleepPct, screenOffMs, screenOffAwakeMs,
-    screenOffSleepPct, false, false, wakeupsPerHr, verdict, summaryAr, "");
+    screenOffSleepPct, screenOffMs > 60_000L, false, false, wakeupsPerHr, verdict, "unknown", summaryAr, "");
   }
 
   IdleReport(long totalMs, long cpuAwakeMs, long deepSleepMs, double deepSleepPct,
              long screenOffMs, long screenOffAwakeMs, double screenOffSleepPct,
              boolean screenOffAdequate, boolean idleWarning,
              double wakeupsPerHr, String verdict, String summaryAr, String overallNote) {
+   this(totalMs, cpuAwakeMs, deepSleepMs, deepSleepPct, screenOffMs, screenOffAwakeMs,
+    screenOffSleepPct, screenOffMs > 60_000L, screenOffAdequate, idleWarning,
+    wakeupsPerHr, verdict, idleWarning ? "low_screen_off" : (screenOffAdequate ? "ok" : "unknown"),
+    summaryAr, overallNote);
+  }
+
+  IdleReport(long totalMs, long cpuAwakeMs, long deepSleepMs, double deepSleepPct,
+             long screenOffMs, long screenOffAwakeMs, double screenOffSleepPct,
+             boolean screenOffDurationValid, boolean screenOffAdequate, boolean idleWarning,
+             double wakeupsPerHr, String verdict, String reasonCode, String summaryAr, String overallNote) {
    this.totalMs = totalMs;
    this.cpuAwakeMs = cpuAwakeMs;
    this.deepSleepMs = deepSleepMs;
@@ -54,13 +68,17 @@ class IdleAnalyzer {
    this.screenOffMs = screenOffMs;
    this.screenOffAwakeMs = screenOffAwakeMs;
    this.screenOffSleepPct = screenOffSleepPct;
+   this.screenOffDurationValid = screenOffDurationValid;
    this.screenOffAdequate = screenOffAdequate;
    this.idleWarning = idleWarning;
    this.wakeupsPerHr = wakeupsPerHr;
    this.verdict = verdict;
+   this.reasonCode = (reasonCode == null || reasonCode.isEmpty()) ? "unknown" : reasonCode;
    this.summaryAr = summaryAr;
    this.overallNote = overallNote == null ? "" : overallNote;
   }
+
+  boolean cpuValid() { return deepSleepPct >= 0.0 && Double.isFinite(deepSleepPct); }
  }
 
  static DozeState parseDeviceIdle(String raw) {
@@ -96,64 +114,104 @@ class IdleAnalyzer {
  }
 
  static IdleReport analyze(BatteryStatsParser.Report bs, int totalWakeups) {
-  if (bs == null
-      || !Double.isFinite(bs.realtimeMs) || !Double.isFinite(bs.uptimeMs)
-      || bs.realtimeMs <= 60000 || bs.uptimeMs < 0 || bs.uptimeMs > bs.realtimeMs) {
-   return new IdleReport(0, 0, 0, -1, 0, 0, -1, false, false, -1, "unknown",
+  if (bs == null) {
+   return new IdleReport(0, 0, 0, -1, 0, 0, -1, false, false, false, -1, "unknown", "no_data",
     Lang.pick("Not enough valid data to analyze CPU Deep Sleep.","لا تتوفر بيانات صالحة كافية لتحليل السكون العميق (CPU Deep Sleep)."),
     Lang.pick("Overall: unavailable | Screen-off: unavailable","الإجمالي: غير متاح | الشاشة مغلقة: غير متاح"));
   }
-  long total = (long) bs.realtimeMs;
-  long awake = (long) bs.uptimeMs;
-  long sleep = Math.max(0, total - awake);
-  double deepPct = (sleep * 100.0) / total;
+  boolean rtFinite = Double.isFinite(bs.realtimeMs);
+  boolean upFinite = Double.isFinite(bs.uptimeMs);
+  boolean offFinite = Double.isFinite(bs.screenOffMs);
+  boolean offAwakeFinite = Double.isFinite(bs.screenOffAwakeMs);
+  boolean anyNonFinite = !rtFinite || !upFinite || !offFinite || !offAwakeFinite;
 
-  boolean offFinite = Double.isFinite(bs.screenOffMs) && Double.isFinite(bs.screenOffAwakeMs);
+  boolean cpuValid = rtFinite && upFinite
+   && bs.realtimeMs > 60_000.0
+   && bs.uptimeMs >= 0.0
+   && bs.uptimeMs <= bs.realtimeMs + ROUNDING_TOLERANCE_MS;
+  boolean cpuMissing = rtFinite && upFinite && (bs.realtimeMs <= 60_000.0 || bs.uptimeMs < 0.0);
+  boolean cpuInconsistent = !rtFinite || !upFinite || (bs.realtimeMs > 60_000.0 && bs.uptimeMs > bs.realtimeMs + ROUNDING_TOLERANCE_MS);
+
+  long total = (rtFinite && bs.realtimeMs > 60_000.0) ? (long) bs.realtimeMs : 0L;
+  long awake = cpuValid ? Math.min(total, (long) Math.max(0.0, bs.uptimeMs)) : 0L;
+  long sleep = cpuValid ? Math.max(0L, total - awake) : 0L;
+  double deepPct = cpuValid ? ((sleep * 100.0) / total) : -1.0;
+
+  double hrs = total / 3_600_000.0;
+  double wph = (cpuValid && totalWakeups >= 0 && hrs > 0.1) ? (totalWakeups / hrs) : -1.0;
+
+  // Retain valid screen-off duration independently even when CPU counters are missing/inconsistent.
+  boolean offDurBase = offFinite && bs.screenOffMs > 60_000.0;
+  boolean offExceedsRt = offDurBase && cpuValid && bs.screenOffMs > bs.realtimeMs + ROUNDING_TOLERANCE_MS;
+  boolean offDurationValid = offDurBase && !offExceedsRt;
+  long offTotal = offDurationValid
+   ? (cpuValid ? Math.min(total, (long) bs.screenOffMs) : (long) bs.screenOffMs)
+   : 0L;
+
+  // If CPU is missing or inconsistent, KEEP valid screen-off duration, NULL sleep ratios, and suppress warnings.
+  if (!cpuValid) {
+   String rc = (!rtFinite || !upFinite || !offFinite || !offAwakeFinite) ? "nonfinite"
+    : (cpuInconsistent ? "cpu_inconsistent" : "cpu_missing");
+   double offMinOnly = offTotal / 60_000.0;
+   String overallTxt = String.format(Locale.US,
+    Lang.pick("Overall: unavailable (%s) | Screen-off: %s",
+              "الإجمالي: غير متاح (%s) | الشاشة مغلقة: %s"),
+    rc,
+    offDurationValid
+     ? String.format(Locale.US, Lang.pick("%.0f min (sleep ratio unavailable)", "%.0f د (نسبة السكون غير متاحة)"), offMinOnly)
+     : Lang.pick("unavailable", "غير متاح"));
+   String note = offDurationValid
+    ? String.format(Locale.US,
+       Lang.pick("Screen-off duration retained (%.0f min), but CPU counters are %s — sleep ratios suppressed (no idle warning).",
+                 "تم حفظ مدة إغلاق الشاشة (%.0f د)، لكن عدادات المعالج %s — تم إخفاء نسب السكون (لا يوجد تحذير خمول)."),
+       offMinOnly, "cpu_missing".equals(rc) ? Lang.pick("missing", "مفقودة") : Lang.pick("inconsistent", "غير متسقة"))
+    : Lang.pick("Not enough valid data to analyze CPU Deep Sleep (reason: " + rc + ").",
+                "لا تتوفر بيانات صالحة كافية لتحليل السكون العميق (السبب: " + rc + ").");
+   return new IdleReport(total, 0L, 0L, -1.0, offTotal, 0L, -1.0,
+    offDurationValid, false, false, -1.0, "unknown", rc, note, overallTxt);
+  }
+
   boolean offProvided = !offFinite || bs.screenOffMs > 0.0 || bs.screenOffAwakeMs >= 0.0;
-  boolean offSubsetOk = offFinite
-   && bs.screenOffMs > 60000.0
-   && bs.screenOffMs <= bs.realtimeMs
+  boolean offAwakeMissing = offDurationValid && offAwakeFinite && bs.screenOffAwakeMs < 0.0;
+  boolean offSubsetOk = offDurationValid && offAwakeFinite
    && bs.screenOffAwakeMs >= 0.0
-   && bs.screenOffAwakeMs <= bs.screenOffMs
-   && bs.screenOffAwakeMs <= bs.uptimeMs
-   && (bs.uptimeMs - bs.screenOffAwakeMs) <= (bs.realtimeMs - bs.screenOffMs);
-  boolean offInconsistent = offProvided && !offSubsetOk
-   && (!offFinite || bs.screenOffMs > bs.realtimeMs || bs.screenOffMs < 0.0
-       || (bs.screenOffMs > 60000.0 && (bs.screenOffAwakeMs < 0.0 || bs.screenOffAwakeMs > bs.screenOffMs
-           || bs.screenOffAwakeMs > bs.uptimeMs
-           || (bs.uptimeMs - bs.screenOffAwakeMs) > (bs.realtimeMs - bs.screenOffMs))));
+   && bs.screenOffAwakeMs <= bs.screenOffMs + ROUNDING_TOLERANCE_MS
+   && bs.screenOffAwakeMs <= bs.uptimeMs + ROUNDING_TOLERANCE_MS
+   && (bs.uptimeMs - Math.min(bs.screenOffAwakeMs, bs.screenOffMs))
+      <= (bs.realtimeMs - Math.min(bs.screenOffMs, bs.realtimeMs)) + ROUNDING_TOLERANCE_MS;
+  boolean offInconsistent = (offProvided && !offSubsetOk && !offAwakeMissing) || anyNonFinite || offExceedsRt;
 
-  long offTotal = offSubsetOk ? (long) bs.screenOffMs : 0L;
-  long offAwake = offSubsetOk ? (long) bs.screenOffAwakeMs : 0L;
+  long offAwake = offSubsetOk ? Math.min(offTotal, (long) Math.max(0.0, bs.screenOffAwakeMs)) : 0L;
   boolean offValid = offSubsetOk;
-  double offSleepPct = offValid ? (((offTotal - offAwake) * 100.0) / offTotal) : -1;
+  double offSleepPct = offValid ? Math.max(0.0, Math.min(100.0, ((offTotal - offAwake) * 100.0) / offTotal)) : -1.0;
   boolean offAdequate = offValid && offTotal >= MIN_SCREEN_OFF_EVIDENCE_MS;
 
-  double hrs = total / 3600000.0;
-  double wph = (totalWakeups >= 0 && hrs > 0.1) ? (totalWakeups / hrs) : -1;
-
-  double offMin = offTotal / 60000.0;
-  String offStatusLbl = offValid
-   ? String.format(Locale.US, "%.1f%% (%.0f min%s)", offSleepPct, offMin,
-      offAdequate ? "" : Lang.pick(", short window", ", نافذة قصيرة"))
-   : (offInconsistent
-      ? Lang.pick("inconsistent/invalid", "غير متسق/غير صالح")
-      : Lang.pick("unavailable", "غير متاح"));
+  double offMin = offTotal / 60_000.0;
+  String offStatusLbl;
+  if (offValid) {
+   offStatusLbl = String.format(Locale.US, "%.1f%% (%.0f min%s)", offSleepPct, offMin,
+    offAdequate ? "" : Lang.pick(", short window", ", نافذة قصيرة"));
+  } else if (offAwakeMissing && offDurationValid) {
+   offStatusLbl = String.format(Locale.US, Lang.pick("%.0f min (awake counter unavailable)", "%.0f د (عداد الاستيقاظ غير متاح)"), offMin);
+  } else if (offInconsistent) {
+   offStatusLbl = offDurationValid
+    ? String.format(Locale.US, Lang.pick("%.0f min (ratio inconsistent)", "%.0f د (النسبة غير متسقة)"), offMin)
+    : Lang.pick("inconsistent/invalid", "غير متسق/غير صالح");
+  } else {
+   offStatusLbl = Lang.pick("unavailable", "غير متاح");
+  }
   String overallNote = String.format(Locale.US,
    Lang.pick("Overall: %.1f%% | Screen-off: %s",
              "الإجمالي: %.1f%% | الشاشة مغلقة: %s"),
-   deepPct,
-   offValid
-    ? String.format(Locale.US,
-       Lang.pick("%.1f%% (%.0f min%s)", "%.1f%% (%.0f د%s)"),
-       offSleepPct, offMin, offAdequate ? "" : Lang.pick(", short window", ", نافذة قصيرة"))
-    : offStatusLbl);
+   deepPct, offStatusLbl);
 
   String verdict;
+  String reasonCode;
   String note;
   boolean idleWarning = false;
   if (offAdequate && offSleepPct < 70.0) {
    verdict = "strong";
+   reasonCode = "low_screen_off";
    idleWarning = true;
    note = String.format(Locale.US,
     Lang.pick("Idle warning (supported): screen-off sleep is low (%.1f%% over %.0f min). Overall deep sleep is %.1f%%.",
@@ -161,6 +219,7 @@ class IdleAnalyzer {
     offSleepPct, offMin, deepPct);
   } else if (offAdequate && offSleepPct >= 80.0) {
    verdict = "strong";
+   reasonCode = "ok";
    idleWarning = false;
    if (deepPct < 70.0) {
     note = String.format(Locale.US,
@@ -174,38 +233,53 @@ class IdleAnalyzer {
      offSleepPct, offMin, deepPct);
    }
   } else if (offAdequate) {
-   // 70.0% <= offSleepPct < 80.0%: moderate, not a critical idle warning
    verdict = "unknown";
+   reasonCode = "moderate";
    idleWarning = false;
    note = String.format(Locale.US,
     Lang.pick("Moderate screen-off sleep (%.1f%% over %.0f min; overall %.1f%%). No idle warning triggered; keep monitoring.",
               "سكون متوسط أثناء إغلاق الشاشة (%.1f%% خلال %.0f د؛ الإجمالي %.1f%%). لا يوجد تحذير خمول حاليًا؛ استمر في المراقبة."),
     offSleepPct, offMin, deepPct);
   } else {
-   // Insufficient, missing, nonfinite, or inconsistent screen-off evidence: NEVER emit an idle warning.
    idleWarning = false;
-   if (offInconsistent) {
+   if (!offFinite || !offAwakeFinite) {
     verdict = "unknown";
+    reasonCode = "nonfinite";
     note = String.format(Locale.US,
      Lang.pick("Screen-off counters are inconsistent or nonfinite — rejected with no idle warning. Overall deep sleep is %.1f%%.",
                "بيانات إغلاق الشاشة غير متسقة أو غير صالحة — تم رفضها بدون تحذير خمول. السكون الإجمالي %.1f%%."),
      deepPct);
-   } else if (deepPct >= 88.0) {
-    verdict = "strong";
-    note = String.format(Locale.US,
-     Lang.pick("High overall sleep efficiency (%.1f%%), though screen-off window is %s (no idle warning).",
-               "كفاءة سكون إجمالية مرتفعة (%.1f%%)، لكن نافذة إغلاق الشاشة %s (لا يوجد تحذير خمول)."),
-     deepPct, offValid ? String.format(Locale.US, Lang.pick("short (%.0f min)", "قصيرة (%.0f د)"), offMin) : Lang.pick("unavailable", "غير متاحة"));
-   } else {
+   } else if (offAwakeMissing && offDurationValid) {
     verdict = "unknown";
+    reasonCode = "cpu_missing";
     note = String.format(Locale.US,
-     Lang.pick("Insufficient screen-off evidence (%s) to judge idle sleep — no idle warning. Overall deep sleep is %.1f%% (affected by screen-on use).",
-               "أدلة إغلاق الشاشة غير كافية (%s) للحكم على الخمول — لا يوجد تحذير خمول. السكون الإجمالي %.1f%% (يتأثر باستخدام الشاشة)."),
-     offValid ? String.format(Locale.US, Lang.pick("%.0f min < 15 min", "%.0f د < 15 د"), offMin) : Lang.pick("unavailable", "غير متاحة"),
+     Lang.pick("Screen-off duration retained (%.0f min), but screen-off awake counter is missing — ratio suppressed (no idle warning). Overall %.1f%%.",
+               "تم حفظ مدة إغلاق الشاشة (%.0f د)، لكن عداد استيقاظ الشاشة المغلقة مفقود — تم إخفاء النسبة (لا تحذير خمول). الإجمالي %.1f%%."),
+     offMin, deepPct);
+   } else if (offInconsistent) {
+    verdict = "unknown";
+    reasonCode = "subset_inconsistent";
+    note = String.format(Locale.US,
+     Lang.pick("Screen-off counters are inconsistent or nonfinite — rejected with no idle warning. Overall deep sleep is %.1f%%.",
+               "بيانات إغلاق الشاشة غير متسقة أو غير صالحة — تم رفضها بدون تحذير خمول. السكون الإجمالي %.1f%%."),
+     deepPct);
+   } else if (offValid) {
+    verdict = deepPct >= 88.0 ? "strong" : "unknown";
+    reasonCode = "short_screen_off";
+    note = String.format(Locale.US,
+     Lang.pick("Insufficient screen-off evidence (%.0f min < 15 min) — no idle warning. Overall deep sleep is %.1f%%.",
+               "أدلة إغلاق الشاشة غير كافية (%.0f د < 15 د) — لا يوجد تحذير خمول. السكون الإجمالي %.1f%%."),
+     offMin, deepPct);
+   } else {
+    verdict = deepPct >= 88.0 ? "strong" : "unknown";
+    reasonCode = "no_screen_off";
+    note = String.format(Locale.US,
+     Lang.pick("Screen-off window unavailable — no idle warning. Overall deep sleep is %.1f%%.",
+               "نافذة إغلاق الشاشة غير متاحة — لا يوجد تحذير خمول. السكون الإجمالي %.1f%%."),
      deepPct);
    }
   }
   return new IdleReport(total, awake, sleep, deepPct, offTotal, offAwake, offSleepPct,
-   offAdequate, idleWarning, wph, verdict, note, overallNote);
+   offDurationValid, offAdequate, idleWarning, wph, verdict, reasonCode, note, overallNote);
  }
 }

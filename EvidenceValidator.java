@@ -184,6 +184,11 @@ final class EvidenceValidator {
   if ("invalid_wakelock_data".equals(code) || "wakelock_reset".equals(code)) return Lang.pick("Invalid or reset wakelock counter", "عداد Wakelock غير صالح أو أُعيد ضبطه");
   if ("no_eligible_apps".equals(code)) return Lang.pick("No auto-eligible single-app entries in delta", "لا توجد تطبيقات فردية مؤهلة للقرار التلقائي");
   if ("predates_action".equals(code)) return Lang.pick("Delta window started before optimization action", "نافذة القياس بدأت قبل تنفيذ الإجراء");
+  if ("baseline_restored".equals(code)) return Lang.pick("Continuity verified across restart — awaiting fresh snapshot", "تم التحقق من الاستمرارية بعد إعادة التشغيل — بانتظار لقطة جديدة");
+  if ("baseline_corrupt".equals(code)) return Lang.pick("Saved baseline corrupt or missing — cleared safely", "خط الأساس المحفوظ تالف أو مفقود — تم مسحه بأمان");
+  if ("boot_count_unavailable".equals(code)) return Lang.pick("Evidence reset: boot count unavailable", "تم تصفير الأدلة: عداد الإقلاع غير متاح");
+  if ("clock_rollback".equals(code)) return Lang.pick("Evidence reset: wall clock moved backward", "تم تصفير الأدلة: تراجع ساعة النظام");
+  if ("clock_drift".equals(code)) return Lang.pick("Evidence reset: excessive clock drift vs monotonic time", "تم تصفير الأدلة: انحراف كبير بين ساعة النظام والوقت الرتيب");
   return Lang.pick("Evidence unavailable or unverified", "الأدلة غير متاحة أو غير موثّقة");
  }
 
@@ -419,6 +424,131 @@ final class EvidenceValidator {
    this.deltaEndWallMs = deltaEndWallMs;
    this.chargingBoundary = chargingBoundary;
    this.rejectionCode = rejectionCode == null ? "" : rejectionCode;
+  }
+ }
+
+ /**
+  * Bounded private minimal baseline persisted across process death (Item 2).
+  * Stores strictly numeric continuity metadata + verified epoch — zero raw dumps,
+  * zero package names, zero UIDs. Never triggers stale automatic actions.
+  */
+ static final class PersistedBaseline {
+  static final int VERSION = 1;
+  static final long MAX_CLOCK_DRIFT_MS = 5 * 60_000L;
+  static final int CHARGE_BURST_DELTA_UAH = 5_000;
+
+  final int bootCount;
+  final int chargingFlag;      // 0 discharging, 1 charging/full
+  final int chargeCounter;     // -1 if unavailable
+  final String epoch;
+  final long baselineElapsedMs;
+  final long baselineWallMs;
+  final long timeOnBatteryMs;
+  final long savedAtWallMs;
+
+  PersistedBaseline(int bootCount, int chargingFlag, int chargeCounter, String epoch,
+                    long baselineElapsedMs, long baselineWallMs, long timeOnBatteryMs, long savedAtWallMs) {
+   this.bootCount = bootCount;
+   this.chargingFlag = chargingFlag;
+   this.chargeCounter = chargeCounter;
+   this.epoch = epoch == null ? "" : epoch.replace('|', '_').replace('\n', ' ').trim();
+   this.baselineElapsedMs = baselineElapsedMs;
+   this.baselineWallMs = baselineWallMs;
+   this.timeOnBatteryMs = timeOnBatteryMs;
+   this.savedAtWallMs = savedAtWallMs;
+  }
+
+  String encode() {
+   return "v" + VERSION + "|" + bootCount + "|" + chargingFlag + "|" + chargeCounter + "|"
+    + epoch + "|" + baselineElapsedMs + "|" + baselineWallMs + "|" + timeOnBatteryMs + "|" + savedAtWallMs;
+  }
+
+  static PersistedBaseline decode(String raw) {
+   if (raw == null || raw.isEmpty() || raw.length() > 512) return null;
+   String[] p = raw.split("\\|", 9);
+   if (p.length != 9 || !("v" + VERSION).equals(p[0])) return null;
+   try {
+    int boot = Integer.parseInt(p[1]);
+    int chg = Integer.parseInt(p[2]);
+    int cc = Integer.parseInt(p[3]);
+    String ep = p[4].trim();
+    long el = Long.parseLong(p[5]);
+    long wa = Long.parseLong(p[6]);
+    long bat = Long.parseLong(p[7]);
+    long sv = Long.parseLong(p[8]);
+    if (ep.isEmpty() || el < 0L || wa <= 0L || bat < 0L) return null;
+    return new PersistedBaseline(boot, chg, cc, ep, el, wa, bat, sv);
+   } catch (NumberFormatException ignored) {
+    return null;
+   }
+  }
+
+  /**
+   * Validates continuity across process death. Returns "ok" if continuous,
+   * or an explicit invalidation reason code otherwise.
+   */
+  String validateContinuity(int curBootCount, int curChargingFlag, int curChargeCounter,
+                            long nowElapsedMs, long nowWallMs, long maxAgeMs) {
+   if (epoch.isEmpty()) return "missing_epoch";
+   if (bootCount < 0 || curBootCount < 0) return "boot_count_unavailable";
+   if (bootCount != curBootCount) return "reboot_detected";
+   if (chargingFlag != 0 || curChargingFlag != 0) return "charging_boundary";
+   if (chargeCounter > 0 && curChargeCounter > 0 && curChargeCounter > chargeCounter + CHARGE_BURST_DELTA_UAH) {
+    return "charge_burst";
+   }
+   if (nowElapsedMs < baselineElapsedMs) return "invalid_timing";
+   if (nowWallMs < baselineWallMs) return "clock_rollback";
+   long cap = maxAgeMs > 0L ? Math.min(maxAgeMs, MAX_DIFF_GAP_MS) : MAX_DIFF_GAP_MS;
+   long elDelta = nowElapsedMs - baselineElapsedMs;
+   long waDelta = nowWallMs - baselineWallMs;
+   if (elDelta > cap || waDelta > cap) return "window_too_long";
+   if (Math.abs(waDelta - elDelta) > MAX_CLOCK_DRIFT_MS) return "clock_drift";
+   return "ok";
+  }
+ }
+
+ /** Restores continuity metadata into a Tracker ONLY if all checks pass; never fabricates per-UID diffs. */
+ static Result restoreBaselineInto(Tracker tracker, String encoded,
+                                   int curBootCount, int curChargingFlag, int curChargeCounter,
+                                   long nowElapsedMs, long nowWallMs, long maxAgeMs) {
+  if (tracker == null) return new Result(GRADE_INFO, false, "baseline_missing", reasonText("baseline_missing"));
+  PersistedBaseline pb = PersistedBaseline.decode(encoded);
+  if (pb == null) {
+   tracker.invalidateDecisionEvidence("baseline_corrupt");
+   return new Result(GRADE_INFO, false, "baseline_corrupt",
+    Lang.pick("Saved baseline missing or corrupt — cleared safely.", "خط الأساس المحفوظ مفقود أو تالف — تم مسحه بأمان."));
+  }
+  String vc = pb.validateContinuity(curBootCount, curChargingFlag, curChargeCounter, nowElapsedMs, nowWallMs, maxAgeMs);
+  if (!"ok".equals(vc)) {
+   tracker.invalidateDecisionEvidence(vc);
+   return new Result(GRADE_INFO, false, vc, reasonText(vc));
+  }
+  // Continuity confirmed: record restored metadata WITHOUT fabricating any stale per-UID diff or auto action.
+  synchronized (tracker) {
+   tracker.decisionBaseline = null;
+   tracker.decisionDiff = null;
+   tracker.decisionBaselineElapsedMs = pb.baselineElapsedMs;
+   tracker.decisionUpdatedElapsedMs = nowElapsedMs;
+   tracker.decisionDeltaStartWallMs = pb.baselineWallMs;
+   tracker.decisionDeltaEndWallMs = nowWallMs;
+   tracker.lastStatusCode = "baseline_restored";
+   tracker.lastRejectionCode = "awaiting_fresh_snapshot";
+  }
+  return new Result(GRADE_RECOMMEND, true, "baseline_restored",
+   Lang.pick("Continuity verified across restart — awaiting fresh snapshot (no stale auto actions).",
+             "تم التحقق من الاستمرارية بعد إعادة التشغيل — بانتظار لقطة جديدة (لا توجد إجراءات آلية قديمة)."));
+ }
+
+ /** Exports minimal continuity baseline from an active verified tracker, or null if unavailable. */
+ static PersistedBaseline exportBaselineFrom(Tracker tracker, int bootCount, int chargingFlag,
+                                             int chargeCounter, long nowWallMs) {
+  if (tracker == null) return null;
+  synchronized (tracker) {
+   if (tracker.decisionBaseline == null || !hasVerifiedEpoch(tracker.decisionBaseline)) return null;
+   if (tracker.decisionBaselineElapsedMs < 0L || chargingFlag != 0) return null;
+   return new PersistedBaseline(bootCount, chargingFlag, chargeCounter,
+    tracker.decisionBaseline.epoch, tracker.decisionBaselineElapsedMs,
+    nowWallMs, (long) Math.max(0.0, tracker.decisionBaseline.timeOnBatteryMs), nowWallMs);
   }
  }
 }

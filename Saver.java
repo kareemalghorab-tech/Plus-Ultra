@@ -78,7 +78,7 @@ class Saver {
   try{
    BatteryInfo.Snapshot b=preloaded!=null?preloaded:BatteryInfo.read(c);
    if(b.isChargingOrFull()){
-    invalidateDecisionEvidence("charging_started");
+    invalidateDecisionEvidence(c, "charging_started");
     return;
    }
    if(b.screenOn!=0||b.level<=15||b.thermalStatus>=2)return;
@@ -89,11 +89,73 @@ class Saver {
    if(!ShizukuBridge.hasDumpPermission(c)&&!ShizukuBridge.hasShizukuPermission(c))return;
    p.edit().putLong("last_idle_attempt",now).apply();
    ShizukuBridge.CmdResult cmd=ShizukuBridge.exec(c,new String[]{"dumpsys","batterystats","--charged"},true);
-   if(cmd.ok&&scanEnabled(c))setCachedStats(BatteryStatsParser.parse(cmd.output,c.getPackageName()));
+   if(cmd.ok&&scanEnabled(c))setCachedStats(c, BatteryStatsParser.parse(cmd.output,c.getPackageName()));
   }catch(RuntimeException ignored){}finally{scanning.set(false);}
  }
+ static final String PREFS_EVIDENCE_BASELINE = "evidence_baseline";
+ static final String KEY_BASELINE_DATA = "minimal_v1";
+
+ static int currentBootCount(Context c) {
+  if (c == null) return -1;
+  try {
+   return android.provider.Settings.Global.getInt(c.getContentResolver(), android.provider.Settings.Global.BOOT_COUNT, -1);
+  } catch (RuntimeException ignored) {
+   return -1;
+  }
+ }
+
+ static void clearPersistedBaseline(Context c) {
+  if (c == null) return;
+  try {
+   c.getSharedPreferences(PREFS_EVIDENCE_BASELINE, 0).edit().remove(KEY_BASELINE_DATA).commit();
+  } catch (RuntimeException ignored) {}
+ }
+
+ private static void savePersistedBaseline(Context c, BatteryInfo.Snapshot b, long nowWall) {
+  if (c == null) return;
+  try {
+   int chg = (b != null && b.isChargingOrFull()) ? 1 : 0;
+   int cc = b != null ? b.chargeCounter : -1;
+   EvidenceValidator.PersistedBaseline pb = EvidenceValidator.exportBaselineFrom(
+    EVIDENCE, currentBootCount(c), chg, cc, nowWall);
+   if (pb != null) {
+    c.getSharedPreferences(PREFS_EVIDENCE_BASELINE, 0).edit().putString(KEY_BASELINE_DATA, pb.encode()).commit();
+   }
+  } catch (RuntimeException ignored) {}
+ }
+
+ /** Restores bounded minimal baseline metadata after process death; invalidates on reboot/charge/drift. */
+ static synchronized EvidenceValidator.Result restoreBaselineIfNeeded(Context c) {
+  if (c == null) return new EvidenceValidator.Result(EvidenceValidator.GRADE_INFO, false, "baseline_missing", "");
+  if (EVIDENCE.currentEpoch() != null && !EVIDENCE.currentEpoch().isEmpty()) {
+   return new EvidenceValidator.Result(EvidenceValidator.GRADE_RECOMMEND, true, "ok", EvidenceValidator.reasonText("ok"));
+  }
+  String raw = c.getSharedPreferences(PREFS_EVIDENCE_BASELINE, 0).getString(KEY_BASELINE_DATA, null);
+  if (raw == null || raw.isEmpty()) {
+   return new EvidenceValidator.Result(EvidenceValidator.GRADE_INFO, false, "baseline_missing", "");
+  }
+  BatteryInfo.Snapshot b = BatteryInfo.read(c);
+  int chg = (b != null && b.isChargingOrFull()) ? 1 : 0;
+  int cc = b != null ? b.chargeCounter : -1;
+  EvidenceValidator.Result res = EvidenceValidator.restoreBaselineInto(
+   EVIDENCE, raw, currentBootCount(c), chg, cc,
+   android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis(), EvidenceValidator.MAX_DIFF_GAP_MS);
+  if (!res.eligible) {
+   clearPersistedBaseline(c);
+   DiagLog.record(c, "evidence", "baseline_invalid", false, 0, res.reasonCode);
+  } else {
+   DiagLog.record(c, "evidence", "baseline_restored", true, 0, "continuity_only_no_stale_actions");
+  }
+  return res;
+ }
+
  static synchronized void resetEvidence(){EVIDENCE.resetAll();statsTime=0;statsWallTime=0;}
+ static synchronized void resetEvidence(Context c){resetEvidence();clearPersistedBaseline(c);}
  static synchronized void invalidateDecisionEvidence(String reasonCode){EVIDENCE.invalidateDecisionEvidence(reasonCode);}
+ static synchronized void invalidateDecisionEvidence(Context c, String reasonCode){
+  EVIDENCE.invalidateDecisionEvidence(reasonCode);
+  clearPersistedBaseline(c);
+ }
  static String evidenceStatusLabel(){return EVIDENCE.statusText();}
  static String lastEvidenceRejectionCode(){return EVIDENCE.lastRejectionCode();}
  static long lastStatsWallMs(){return statsWallTime;}
@@ -124,6 +186,9 @@ class Saver {
  }
 
  static synchronized void setCachedStats(BatteryStatsParser.Report r) {
+  setCachedStats(null, r);
+ }
+ static synchronized void setCachedStats(Context c, BatteryStatsParser.Report r) {
   long nowElapsed=android.os.SystemClock.elapsedRealtime();
   long nowWall=System.currentTimeMillis();
   EvidenceValidator.Result res=EVIDENCE.recordSnapshot(r, nowElapsed, nowWall);
@@ -137,6 +202,9 @@ class Saver {
     statsTime=nowElapsed;
     statsWallTime=nowWall;
    }
+   clearPersistedBaseline(c);
+  } else if (c != null && r != null && EvidenceValidator.hasVerifiedEpoch(r)) {
+   savePersistedBaseline(c, BatteryInfo.read(c), nowWall);
   }
  }
  private static synchronized BatteryStatsParser.Report actionDelta(long applied){
@@ -425,7 +493,9 @@ class Saver {
   int chgFlag = b.isChargingOrFull() ? 1 : 0;
   if (lastChargingFlag != -1 && lastChargingFlag != chgFlag) {
    ShizukuBridge.invalidateBatteryStats();
-   invalidateDecisionEvidence(chgFlag == 1 ? "charging_started" : "charging_stopped");
+   invalidateDecisionEvidence(c, chgFlag == 1 ? "charging_started" : "charging_stopped");
+  } else if (chgFlag == 0) {
+   restoreBaselineIfNeeded(c);
   }
   lastChargingFlag = chgFlag;
   SharedPreferences data = Main.prefs(c);

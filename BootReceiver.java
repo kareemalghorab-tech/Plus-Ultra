@@ -39,7 +39,7 @@ public class BootReceiver extends BroadcastReceiver {
     p.edit().remove("adaptive_interval_min").apply();
    }
    p.edit().remove("last_idle_attempt").apply();Saver.state(c).edit().remove("off_since").apply();
-   Saver.invalidateDecisionEvidence("reboot_detected");
+   Saver.invalidateDecisionEvidence(c, "reboot_detected");
    boolean saverOn = Saver.active(c);
    boolean hasOwn = AppController.hasAnyOwnership(c);
    if (saverOn || hasOwn) {

@@ -276,11 +276,22 @@ final class ForecastEngine {
   final double lowRate;         // -1 when insufficient
   final double highRate;        // -1 when insufficient
   final boolean sufficient;
+  final boolean fallbackUsed;   // true when sparse matched data uses conservative uncalibrated band
+  final String fallbackSource;  // "sparse_exact", "sparse_regime", "sparse_global", or "none"
+  final double fallbackBandPctHr; // conservative half-width pp/h (-1 when unavailable)
   final String note;
 
   CalibratedUncertainty(String status, String stratumUsed, int priorMatchedCount,
                         double mae, double bias, double p80AbsError,
                         double lowRate, double highRate, boolean sufficient, String note) {
+   this(status, stratumUsed, priorMatchedCount, mae, bias, p80AbsError, lowRate, highRate,
+    sufficient, false, "none", -1.0, note);
+  }
+
+  CalibratedUncertainty(String status, String stratumUsed, int priorMatchedCount,
+                        double mae, double bias, double p80AbsError,
+                        double lowRate, double highRate, boolean sufficient,
+                        boolean fallbackUsed, String fallbackSource, double fallbackBandPctHr, String note) {
    this.status = status;
    this.stratumUsed = stratumUsed;
    this.priorMatchedCount = priorMatchedCount;
@@ -290,6 +301,9 @@ final class ForecastEngine {
    this.lowRate = lowRate;
    this.highRate = highRate;
    this.sufficient = sufficient;
+   this.fallbackUsed = fallbackUsed;
+   this.fallbackSource = fallbackSource == null ? "none" : fallbackSource;
+   this.fallbackBandPctHr = fallbackBandPctHr;
    this.note = note == null ? "" : note;
   }
  }
@@ -339,7 +353,8 @@ final class ForecastEngine {
   * Calibrates empirical forecast uncertainty using ONLY completed out-of-sample records
   * with {@code outcomeTs < targetIssuedTs} (strict zero future leakage).
   * Matches exact (regime, network) first, then same regime (never mixing screen-on with screen-off).
-  * Returns {@code status="insufficient"} on cold starts (< MIN_CALIBRATED_COVERAGE matched prior errors).
+  * When matched count is sparse (< MIN_CALIBRATED_COVERAGE), stays {@code status="insufficient"}
+  * (no false confidence) and attaches a transparent conservative fallback band if prior errors exist.
   */
  static CalibratedUncertainty calibrateFromStrictlyPrior(long targetIssuedTs,
                                                        String targetRegime,
@@ -350,10 +365,12 @@ final class ForecastEngine {
   String net = (targetNetwork == null || targetNetwork.isEmpty()) ? "unknown" : targetNetwork;
   if (targetIssuedTs <= 0L || "unknown".equals(reg) || records == null || records.isEmpty()) {
    return new CalibratedUncertainty("insufficient", "none", 0, -1, 0, -1, -1, -1, false,
+    false, "none", -1.0,
     Lang.pick("Cold start / insufficient strictly prior matched outcomes.", "بداية باردة / نتائج سابقة مطابقة غير كافية."));
   }
   ArrayList<ContextErrorRecord> exact = new ArrayList<>();
   ArrayList<ContextErrorRecord> sameRegime = new ArrayList<>();
+  ArrayList<ContextErrorRecord> allPrior = new ArrayList<>();
   for (ContextErrorRecord r : records) {
    if (r == null) continue;
    // STRICT ZERO LEAKAGE: outcome must have completed strictly BEFORE target forecast was issued.
@@ -362,6 +379,7 @@ final class ForecastEngine {
    if (!Double.isFinite(r.predictedRate) || !Double.isFinite(r.actualRate)
        || r.predictedRate < 0.0 || r.actualRate < 0.0
        || r.predictedRate > Model.MAX_RATE || r.actualRate > Model.MAX_RATE) continue;
+   allPrior.add(r);
    if (!reg.equals(r.regime)) continue;
    sameRegime.add(r);
    if (!"unknown".equals(net) && net.equals(r.network)) exact.add(r);
@@ -377,10 +395,37 @@ final class ForecastEngine {
    stratumUsed = reg;
   } else {
    int have = Math.max(exact.size(), sameRegime.size());
-   return new CalibratedUncertainty("insufficient", "none", have, -1, 0, -1, -1, -1, false,
-    String.format(Locale.US,
-     Lang.pick("Insufficient strictly prior %s errors (%d/%d) — uncalibrated.", "أخطاء %s السابقة غير كافية (%d/%d) — غير معايرة."),
-     reg, have, MIN_CALIBRATED_COVERAGE));
+   // Transparent conservative fallback (NEVER marks calibrated/sufficient!) using strictly prior errors only.
+   List<ContextErrorRecord> fbPool;
+   String fbSource;
+   if (!exact.isEmpty()) { fbPool = exact; fbSource = "sparse_exact"; }
+   else if (!sameRegime.isEmpty()) { fbPool = sameRegime; fbSource = "sparse_regime"; }
+   else if (!allPrior.isEmpty()) { fbPool = allPrior; fbSource = "sparse_global"; }
+   else { fbPool = null; fbSource = "none"; }
+   boolean fbUsed = fbPool != null && !fbPool.isEmpty();
+   double fbBand = -1.0;
+   if (fbUsed) {
+    double maxAe = 0.0;
+    for (ContextErrorRecord r : fbPool) {
+     double ae = Math.abs(r.predictedRate - r.actualRate);
+     if (ae > maxAe) maxAe = ae;
+    }
+    // Conservative widening: 1.5x max strictly prior |error|, floored at 1.0 pp/h.
+    fbBand = Math.min(Model.MAX_RATE, Math.max(1.0, maxAe * 1.5));
+   }
+   boolean hasRate = fbUsed && Double.isFinite(expectedRate) && expectedRate >= 0.0;
+   double lo = hasRate ? Math.max(0.0, expectedRate - fbBand) : -1.0;
+   double hi = hasRate ? Math.min(Model.MAX_RATE, expectedRate + fbBand) : -1.0;
+   String msg = fbUsed
+    ? String.format(Locale.US,
+       Lang.pick("Insufficient matched %s errors (%d/%d) — uncalibrated conservative fallback (±%.2f pp/h from %s n=%d).",
+                 "أخطاء %s المطابقة غير كافية (%d/%d) — احتياطي متحفظ غير معاير (±%.2f pp/h من %s n=%d)."),
+       reg, have, MIN_CALIBRATED_COVERAGE, fbBand, fbSource, fbPool.size())
+    : String.format(Locale.US,
+       Lang.pick("Insufficient strictly prior %s errors (%d/%d) — uncalibrated.", "أخطاء %s السابقة غير كافية (%d/%d) — غير معايرة."),
+       reg, have, MIN_CALIBRATED_COVERAGE);
+   return new CalibratedUncertainty("insufficient", "none", have, -1, 0, -1, lo, hi, false,
+    fbUsed, fbSource, fbBand, msg);
   }
 
   // Keep most recent MAX_HISTORY strictly prior outcomes ordered by outcomeTs.
@@ -411,7 +456,8 @@ final class ForecastEngine {
    Lang.pick("Empirical p80 estimate from %d strictly prior %s outcomes (not a guaranteed bound).",
              "تقدير تجريبي p80 من %d نتيجة سابقة مطابقة [%s] (ليس حدًا مضمونًا)."),
    n, stratumUsed);
-  return new CalibratedUncertainty("calibrated", stratumUsed, n, mae, bias, p80, lo, hi, true, note);
+  return new CalibratedUncertainty("calibrated", stratumUsed, n, mae, bias, p80, lo, hi, true,
+   false, "none", -1.0, note);
  }
 
  static final class LiveStats {

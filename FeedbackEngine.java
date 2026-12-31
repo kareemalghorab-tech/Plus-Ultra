@@ -23,6 +23,116 @@ final class FeedbackEngine {
  static final String ACTION_MANUAL_CONFLICT = "manual_conflict";
  static final String ACTION_IDENTITY_MISMATCH = "identity_mismatch";
  static final String ACTION_RESET_LEARNING = "reset_learning";
+ static final String ACTION_SKIP = "skip";
+ static final String ACTION_FAIL = "fail";
+ static final String ACTION_NON_INTERVENTION = "non_intervention";
+
+ /** Strict allowlist of fixed reason codes permitted in privacy-safe aggregate counters (never free text). */
+ static final Set<String> KNOWN_REASON_CODES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+  "ok", "observe_only", "recommend_only", "emergency_stop", "charging_boundary",
+  "shared_or_system_uid", "identity_changed", "identity_mismatch", "evidence_reset",
+  "missing_evidence", "truncated", "unverified_epoch", "epoch_changed", "stale_evidence",
+  "stale_snapshot", "window_too_short", "window_too_long", "missing_app", "evidence_uid_mismatch",
+  "low_attribution", "missing_bg_evidence", "missing_l2_auth", "missing_l3_opt_in",
+  "insufficient_repeated_evidence", "bucket_unreadable", "manual_bucket_override",
+  "manual_conflict", "bucket_not_eligible", "ownership_persist_failed", "write_failed",
+  "verify_failed", "verify_pending", "rollback_failed", "permission_missing",
+  "recent_usage_unavailable", "audio_state_unknown", "active_call", "active_media",
+  "navigation_guard_active", "runtime_evidence_missing", "recent_app", "user_whitelist",
+  "user_policy", "core_system", "active_foreground", "lease_expired", "disabled_or_stop",
+  "auth_revoked", "user_undo", "user_reset", "no_diff", "no_baseline",
+  "incompatible_window", "predates_action", "reboot_detected", "clock_drift",
+  "clock_rollback", "boot_count_unavailable", "baseline_corrupt"
+ )));
+
+ static String sanitizeActionBucket(String actionType) {
+  if (ACTION_APPLY.equals(actionType)) return "applied";
+  if (ACTION_SKIP.equals(actionType)) return "skipped";
+  if (ACTION_UNDO.equals(actionType)) return "undo";
+  if (ACTION_ROLLBACK.equals(actionType)) return "rolledBack";
+  if (ACTION_FAIL.equals(actionType)) return "failed";
+  if (ACTION_NON_INTERVENTION.equals(actionType)) return "nonIntervention";
+  if (ACTION_RESET_LEARNING.equals(actionType)) return "resetLearning";
+  if (ACTION_KEEP.equals(actionType)) return "kept";
+  return "other";
+ }
+
+ static String sanitizeReasonCode(String code) {
+  if (code == null || code.isEmpty()) return "";
+  String c = code.trim();
+  if (c.startsWith("protected:")) c = c.substring("protected:".length());
+  if (c.startsWith("category_")) return "user_policy";
+  return KNOWN_REASON_CODES.contains(c) ? c : "other";
+ }
+
+ static final class DecisionCounts {
+  final Map<String, Integer> actionCounts;
+  final Map<String, Integer> rejectionReasons;
+
+  DecisionCounts(Map<String, Integer> actionCounts, Map<String, Integer> rejectionReasons) {
+   this.actionCounts = Collections.unmodifiableMap(actionCounts);
+   this.rejectionReasons = Collections.unmodifiableMap(rejectionReasons);
+  }
+ }
+
+ /** Privacy-safe aggregation: fixed allowlisted action buckets & reason codes ONLY (zero package/UID/free text). */
+ static DecisionCounts summarizeDecisions(List<ActionEvent> events) {
+  LinkedHashMap<String, Integer> acts = new LinkedHashMap<>();
+  acts.put("applied", 0);
+  acts.put("skipped", 0);
+  acts.put("undo", 0);
+  acts.put("rolledBack", 0);
+  acts.put("kept", 0);
+  acts.put("failed", 0);
+  acts.put("nonIntervention", 0);
+  acts.put("resetLearning", 0);
+  acts.put("other", 0);
+  TreeMap<String, Integer> reasons = new TreeMap<>();
+  if (events != null) {
+   for (ActionEvent ev : events) {
+    if (ev == null) continue;
+    String b = sanitizeActionBucket(ev.actionType);
+    acts.put(b, acts.getOrDefault(b, 0) + 1);
+    if (ACTION_SKIP.equals(ev.actionType) || ACTION_FAIL.equals(ev.actionType)
+        || ACTION_NON_INTERVENTION.equals(ev.actionType) || ACTION_ROLLBACK.equals(ev.actionType)
+        || ACTION_MANUAL_CONFLICT.equals(ev.actionType) || ACTION_IDENTITY_MISMATCH.equals(ev.actionType)
+        || ACTION_UNKNOWN.equals(ev.actionType)) {
+     String rc = sanitizeReasonCode(ev.uncertaintyCode);
+     if (rc.isEmpty()) rc = "other";
+     reasons.put(rc, reasons.getOrDefault(rc, 0) + 1);
+    }
+   }
+  }
+  return new DecisionCounts(acts, reasons);
+ }
+
+ /** Compact bilingual local decision history formatter (UI only — never emitted in privacy ZIP). */
+ static String formatRecentDecisions(List<ActionEvent> events, int limit) {
+  if (events == null || events.isEmpty()) {
+   return Lang.pick("No local app decisions recorded yet.", "لا توجد قرارات تطبيقات مسجلة محليًا بعد.");
+  }
+  StringBuilder sb = new StringBuilder();
+  int shown = 0;
+  for (ActionEvent ev : events) {
+   if (ev == null) continue;
+   if (shown > 0) sb.append('\n');
+   String actLbl = ACTION_APPLY.equals(ev.actionType) ? Lang.pick("Applied", "مطبّق")
+    : (ACTION_SKIP.equals(ev.actionType) ? Lang.pick("Skipped", "متخطّى")
+    : (ACTION_UNDO.equals(ev.actionType) ? Lang.pick("Undo", "تراجع")
+    : (ACTION_ROLLBACK.equals(ev.actionType) ? Lang.pick("Restored", "مُسترجَع")
+    : (ACTION_FAIL.equals(ev.actionType) ? Lang.pick("Failed", "فشل")
+    : (ACTION_NON_INTERVENTION.equals(ev.actionType) ? Lang.pick("Observe/Rec", "مراقبة/توصية")
+    : (ACTION_KEEP.equals(ev.actionType) ? Lang.pick("Kept", "مُثبّت")
+    : ev.actionType))))));
+   String who = ev.pkg.isEmpty() ? "system" : ev.pkg;
+   String code = ev.uncertaintyCode.isEmpty() ? ev.reason : ev.uncertaintyCode;
+   sb.append("• ").append(actLbl).append(" — ").append(who);
+   if (!code.isEmpty()) sb.append(" (").append(code).append(')');
+   shown++;
+   if (shown >= limit) break;
+  }
+  return sb.toString();
+ }
 
  static final String OUTCOME_PENDING = "pending";
  static final String OUTCOME_IMPROVED = "improved";

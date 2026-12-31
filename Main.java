@@ -368,7 +368,7 @@ public class Main extends Activity {
 
   SharedPreferences.Editor e = p.edit();
   if (snap.isChargingOrFull() || snap.level < 0) {
-   if (snap.isChargingOrFull()) Saver.invalidateDecisionEvidence("charging_started");
+   if (snap.isChargingOrFull()) Saver.invalidateDecisionEvidence(c, "charging_started");
    e.remove("level").remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("counter").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
@@ -379,7 +379,7 @@ public class Main extends Activity {
    && snap.chargeCounterUah > oldCounter + CHARGE_RISE_UAH;
   if (chargeDetected) {
    ShizukuBridge.invalidateBatteryStats();
-   Saver.invalidateDecisionEvidence("charge_burst");
+   Saver.invalidateDecisionEvidence(c, "charge_burst");
    saveBaseline(e, snap, now).remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
@@ -730,13 +730,24 @@ public class Main extends Activity {
   getWindow().getDecorView().setLayoutDirection(Lang.ar?View.LAYOUT_DIRECTION_RTL:View.LAYOUT_DIRECTION_LTR);
   p = prefs(this);
   long curVerCode = AppVersion.code(this);
+  String curVerName = AppVersion.name(this);
+  long nowVerMs = java.lang.System.currentTimeMillis();
   long prevVerCode = p.getLong("tracked_version_code", -1L);
+  List<VersionHistory.Boundary> vHist = VersionHistory.decode(p.getString("version_history", ""));
+  List<VersionHistory.Boundary> vNext = VersionHistory.recordIfChanged(vHist, curVerCode, curVerName, nowVerMs);
+  SharedPreferences.Editor verEd = p.edit();
   if (prevVerCode <= 0L) {
-   p.edit().putLong("tracked_version_code", curVerCode).apply();
+   verEd.putLong("tracked_version_code", curVerCode);
   } else if (prevVerCode != curVerCode) {
-   p.edit().putLong("tracked_version_code", curVerCode)
-    .putLong("app_version_changed_at", java.lang.System.currentTimeMillis()).apply();
+   verEd.putLong("tracked_version_code", curVerCode)
+    .putLong("app_version_changed_at", nowVerMs);
   }
+  if (vNext.size() != vHist.size()) {
+   verEd.putString("version_history", VersionHistory.encode(vNext));
+  }
+  verEd.apply();
+  final Context bootAppCtx = getApplicationContext();
+  BG_EXECUTOR.execute(() -> Saver.restoreBaselineIfNeeded(bootAppCtx));
   installDiagnostics();
   String last=getSharedPreferences("diagnostics",0).getString("failure",null);
   if(last!=null){recovery(last);return;}
@@ -2254,7 +2265,7 @@ public class Main extends Activity {
     }
     if (lastStats != null) prevStats = lastStats;
     lastStats = rep;
-    Saver.setCachedStats(rep);
+    Saver.setCachedStats(getApplicationContext(), rep);
     Saver.recordVerifiedBgEpochs(getApplicationContext());
     lastRawBsHeader = firstLines(res.output, 12);
     lastStatsSource = "shizuku".equals(res.source) ? Lang.pick("Direct Shizuku","Shizuku مباشر") : Lang.pick("DUMP permission","صلاحية DUMP");
@@ -3112,8 +3123,12 @@ public class Main extends Activity {
    } else if (idrUi.screenOffAdequate) {
     bsb.append(Lang.pick("\n• Idle status: no idle warning", "\n• حالة الخمول: لا يوجد تحذير خمول"));
    } else {
-    bsb.append(Lang.pick("\n• Idle status: no warning (screen-off window < 15 min or unavailable)", "\n• حالة الخمول: لا تحذير (نافذة إغلاق الشاشة < 15 د أو غير متاحة)"));
+    bsb.append(Lang.pick("\n• Idle status: no warning (", "\n• حالة الخمول: لا تحذير ("))
+       .append(idrUi.reasonCode).append(')');
    }
+   long bsAgeMin = (lastStatsTime > 0L && nowBsUi >= lastStatsTime) ? ((nowBsUi - lastStatsTime) / 60_000L) : -1L;
+   IntervalEngine.Summary s24Bs = IntervalEngine.summarize(rows, nowBsUi - 86_400_000L);
+   bsb.append("\n\n").append(DiagnosticZipExporter.buildWindowComparisonText(bs, bsAgeMin, s24Bs));
    if(bs.totalEstMah>0) bsb.append(String.format(Locale.US,Lang.pick("\n• System est. total energy %.1f mAh","\n• تقدير النظام لإجمالي الطاقة %.1f mAh"),bs.totalEstMah));
    if (bs.screenOffDrainPerHr >= 0) bsb.append(String.format(Locale.US, Lang.pick("\n• Screen-off drain in system window: %.2f%%/hr","\n• سحب إغلاق الشاشة في فترة النظام: %.2f%%/س"), bs.screenOffDrainPerHr));
    if (bs.weakSignalPct >= 0) bsb.append(String.format(Locale.US, Lang.pick("\n• Weak signal time: %.1f%%","\n• وقت الشبكة الضعيفة: %.1f%%"), bs.weakSignalPct));
@@ -3415,6 +3430,10 @@ public class Main extends Activity {
   ivb.append(Lang.pick("\n• Rolling windows: 7d=","\n• النوافذ المتدحرجة: 7ي=")).append(w7.avgRate >= 0 ? fmt(w7.avgRate) : "—")
      .append(Lang.pick(" | 14d="," | 14ي=")).append(w14.avgRate >= 0 ? fmt(w14.avgRate) : "—")
      .append(Lang.pick(" | 30d="," | 30ي=")).append(w30.avgRate >= 0 ? fmt(w30.avgRate) : "—");
+  List<VersionHistory.Boundary> vBoundsUi = VersionHistory.decode(p.getString("version_history", ""));
+  VersionHistory.ComparisonReport vRepUi = VersionHistory.compareByVersion(rows, vBoundsUi);
+  ivb.append(Lang.pick("\n• By app build (boundaries excluded):\n", "\n• حسب إصدار التطبيق (مع استبعاد فترات العبور):\n"))
+     .append(VersionHistory.summaryText(vRepUi));
   if (prevStats != null && bs != null) {
    BatteryStatsParser.DiffResult df = BatteryStatsParser.diff(prevStats, bs);
    ivb.append(df.resetDetected ? Lang.pick("\n• BatteryStats diff: counter reset detected","\n• فرق BatteryStats: تم رصد إعادة تعيين للعداد")
@@ -3678,10 +3697,17 @@ public class Main extends Activity {
    rows.size(), mlSt, cm, dashAn, dashActions, dashHistory, dashProt, dashOwned, dashStop, dashShz
   );
   ForecastEngine.OutcomeCounts fbOut = ForecastEngine.summarizeOutcomes(dashHistory);
+  FeedbackEngine.DecisionCounts fbDec = FeedbackEngine.summarizeDecisions(dashHistory);
   fbSummary += String.format(Locale.US,
    Lang.pick("\n• Action outcomes (recent log): applied %d • kept %d • rolled back %d • unknown %d • undo %d (no battery-savings claim without device validation)",
              "\n• نتائج الإجراءات (السجل الأخير): مطبّق %d • مثبّت %d • متراجع %d • غير معروف %d • تراجع يدوي %d (لا يوجد ادعاء توفير بدون اختبار جهاز)"),
    fbOut.applied, fbOut.kept, fbOut.rolledBack, fbOut.unknown, fbOut.undo);
+  fbSummary += String.format(Locale.US,
+   Lang.pick("\n• Decision log counts: skipped %d • failed %d • non-intervention %d",
+             "\n• إحصاء القرارات: متخطّى %d • فشل %d • بدون تدخّل %d"),
+   fbDec.actionCounts.get("skipped"), fbDec.actionCounts.get("failed"), fbDec.actionCounts.get("nonIntervention"));
+  fbSummary += Lang.pick("\n\nRecent local app decisions:\n", "\n\nأحدث قرارات التطبيقات المحلية:\n")
+   + FeedbackEngine.formatRecentDecisions(dashHistory, 8);
   String leaseTxt = AppController.activeLeaseSummary(this, java.lang.System.currentTimeMillis());
   if (!leaseTxt.isEmpty()) {
    fbSummary += Lang.pick("\n\nBounded temporary leases (3.5B):\n", "\n\nالقيود المؤقتة المحددة (3.5B):\n") + leaseTxt;
