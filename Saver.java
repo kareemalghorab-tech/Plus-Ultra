@@ -165,6 +165,130 @@ class Saver {
  static long evidenceGeneration() { return EVIDENCE.evidenceGeneration(); }
  static String evidenceEpoch() { return EVIDENCE.currentEpoch(); }
  static boolean isChargingBoundaryActive() { return EVIDENCE.isChargingBoundary(); }
+
+ /** Shared production provider for 3.5A: reads verified Tracker delta + real timestamps, live audio conservatively, and full protected sets. */
+ static DrainAnomalyEngine.CorrelatedEvidenceInput buildDrainEvidenceInput(Context c, long nowWallMs, long nowElapsedMs) {
+  EvidenceValidator.CorrelationSnapshot cs = EVIDENCE.getVerifiedCorrelationSnapshot(
+   nowElapsedMs, nowWallMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS);
+  boolean activeCall = false;
+  boolean activePlayback = false;
+  boolean audioUnknown = false;
+  boolean activeNav = isNavigationGuardActive(c, nowWallMs);
+  if (c == null) {
+   audioUnknown = true;
+  } else {
+   try {
+    android.media.AudioManager am = (android.media.AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+    if (am == null) audioUnknown = true;
+    else {
+     activeCall = am.getMode() != android.media.AudioManager.MODE_NORMAL;
+     activePlayback = am.isMusicActive();
+    }
+   } catch (RuntimeException ignored) {
+    audioUnknown = true;
+   }
+  }
+  Set<String> prot = collectProtectedSet(c);
+  String verTag = c == null ? "" : (AppVersion.label(c) + " (self-update only)");
+  long verAt = c == null ? 0L : Main.prefs(c).getLong("app_version_changed_at", 0L);
+  return DrainAnomalyEngine.buildInputFromSnapshot(
+   cs, nowWallMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+   activeCall, activeNav, activePlayback, audioUnknown,
+   verTag, verAt, prot);
+ }
+
+ static Set<String> collectProtectedSet(Context c) {
+  HashSet<String> out = new HashSet<>(AppPolicy.CORE_INTEGRITY);
+  if (c == null) return out;
+  try { out.addAll(AppController.getUserAddedWhitelist(c)); } catch (RuntimeException ignored) {}
+  try {
+   Map<String, String> pols = AppController.getAllPolicies(c);
+   Set<String> added = AppController.getUserAddedWhitelist(c);
+   Set<String> removed = AppController.getUserRemovedWhitelist(c);
+   if (pols != null) {
+    for (String pkg : pols.keySet()) {
+     if (!AppPolicy.canAutoRestrict(pkg, pols, added, removed)) out.add(pkg);
+    }
+   }
+  } catch (RuntimeException ignored) {}
+  try {
+   AppControlEngine.RuntimeProtected rt = AppController.collectRuntimeProtected(c);
+   if (rt != null) {
+    out.addAll(rt.activeCalls);
+    out.addAll(rt.activeMedia);
+    out.addAll(rt.activeNavigation);
+    out.addAll(rt.accessibilityServices);
+    out.addAll(rt.vpnApps);
+    out.addAll(rt.deviceAdmins);
+    if (!rt.activeForegroundPkg.isEmpty()) out.add(rt.activeForegroundPkg);
+    if (!rt.defaultDialer.isEmpty()) out.add(rt.defaultDialer);
+    if (!rt.defaultSms.isEmpty()) out.add(rt.defaultSms);
+    if (!rt.defaultIme.isEmpty()) out.add(rt.defaultIme);
+    if (!rt.defaultLauncher.isEmpty()) out.add(rt.defaultLauncher);
+   }
+  } catch (RuntimeException ignored) {}
+  return out;
+ }
+
+ /** Shared bundle separating persisted AI action impact from manual tips baseline (3.5E). */
+ static final class MatchedImpactBundle {
+  final SavingsCalculator.ActionImpactReport aiImpact;
+  final SavingsCalculator.ActionImpactReport tipsImpact;
+  final String latestAiActionPkg;
+  final String latestAiActionStatus;
+  final long latestAiActionAtMs;
+  final int aiActionCount;
+  final int aiKeptCount;
+  final int aiRolledBackCount;
+
+  MatchedImpactBundle(SavingsCalculator.ActionImpactReport aiImpact,
+                      SavingsCalculator.ActionImpactReport tipsImpact,
+                      String latestAiActionPkg, String latestAiActionStatus,
+                      long latestAiActionAtMs, int aiActionCount,
+                      int aiKeptCount, int aiRolledBackCount) {
+   this.aiImpact = aiImpact;
+   this.tipsImpact = tipsImpact;
+   this.latestAiActionPkg = latestAiActionPkg == null ? "" : latestAiActionPkg;
+   this.latestAiActionStatus = latestAiActionStatus == null ? "" : latestAiActionStatus;
+   this.latestAiActionAtMs = latestAiActionAtMs;
+   this.aiActionCount = aiActionCount;
+   this.aiKeptCount = aiKeptCount;
+   this.aiRolledBackCount = aiRolledBackCount;
+  }
+ }
+
+ static MatchedImpactBundle buildMatchedImpactBundle(Context c, List<Model.Point> rows,
+                                                     long evalCutoffMs, double selfDrainMah) {
+  long tipsAt = c == null ? 0L : TipsEngine.appliedAt(c);
+  Map<String, AdaptiveAi.ActionRecord> actions = Collections.emptyMap();
+  if (c != null) {
+   try { actions = Store.get(c).loadAiActions(); } catch (RuntimeException ignored) {}
+  }
+  ArrayList<Long> allTs = new ArrayList<>();
+  if (tipsAt > 0L) allTs.add(tipsAt);
+  AdaptiveAi.ActionRecord latestAi = null;
+  int total = 0, kept = 0, rb = 0;
+  for (AdaptiveAi.ActionRecord r : actions.values()) {
+   if (r == null) continue;
+   total++;
+   if (AdaptiveAi.STATUS_KEPT.equals(r.status)) kept++;
+   else if (AdaptiveAi.STATUS_ROLLED_BACK.equals(r.status)) rb++;
+   if (r.appliedAt > 0L) {
+    allTs.add(r.appliedAt);
+    if (latestAi == null || r.appliedAt > latestAi.appliedAt) latestAi = r;
+   }
+  }
+  long aiAt = latestAi != null ? latestAi.appliedAt : 0L;
+  SavingsCalculator.ActionImpactReport aiImp = SavingsCalculator.evaluateMatchedImpact(
+   rows, aiAt, evalCutoffMs, allTs, "ai_action", selfDrainMah);
+  SavingsCalculator.ActionImpactReport tipsImp = SavingsCalculator.evaluateMatchedImpact(
+   rows, tipsAt, evalCutoffMs, allTs, "manual_tip", selfDrainMah);
+  return new MatchedImpactBundle(
+   aiImp, tipsImp,
+   latestAi != null ? latestAi.pkg : "",
+   latestAi != null ? latestAi.status : "",
+   aiAt, total, kept, rb);
+ }
  static void recordVerifiedBgEpochs(Context c) {
   if (c == null) return;
   BatteryStatsParser.Report d = EVIDENCE.buildVerifiedActionDelta(

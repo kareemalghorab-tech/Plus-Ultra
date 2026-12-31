@@ -395,5 +395,30 @@ final class EvidenceValidator {
    }
    return count;
   }
+
+  synchronized CorrelationSnapshot getVerifiedCorrelationSnapshot(long nowElapsedMs, long nowWallMs, long maxAgeMs) {
+   boolean boundary = isChargingBoundary();
+   BatteryStatsParser.Report d = buildVerifiedActionDelta(0L, nowElapsedMs, nowWallMs, maxAgeMs);
+   String code = d != null ? "ok" : (lastRejectionCode.isEmpty() ? lastStatusCode : lastRejectionCode);
+   return new CorrelationSnapshot(d, decisionDeltaStartWallMs, decisionDeltaEndWallMs, boundary, code);
+  }
+ }
+
+ /** Atomic snapshot of current decision-grade delta and real timestamps for 3.5A correlation. */
+ static final class CorrelationSnapshot {
+  final BatteryStatsParser.Report verifiedDelta;
+  final long deltaStartWallMs;
+  final long deltaEndWallMs;
+  final boolean chargingBoundary;
+  final String rejectionCode;
+
+  CorrelationSnapshot(BatteryStatsParser.Report verifiedDelta, long deltaStartWallMs,
+                      long deltaEndWallMs, boolean chargingBoundary, String rejectionCode) {
+   this.verifiedDelta = verifiedDelta;
+   this.deltaStartWallMs = deltaStartWallMs;
+   this.deltaEndWallMs = deltaEndWallMs;
+   this.chargingBoundary = chargingBoundary;
+   this.rejectionCode = rejectionCode == null ? "" : rejectionCode;
+  }
  }
 }

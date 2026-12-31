@@ -458,13 +458,17 @@ final class DrainAnomalyEngine {
 
  static final class CorrelatedEvidenceInput {
   final BatteryStatsParser.Report verifiedDelta;
+  final long deltaStartWallMs;
+  final long deltaEndWallMs;
   final long snapshotWallMs;
   final long nowWallMs;
   final long maxEvidenceAgeMs;
   final boolean activeCall;
   final boolean activeNavigation;
   final boolean activePlayback;
+  final boolean liveContextUnknown;
   final boolean chargingBoundary;
+  final String trackerRejectionCode;
   final String versionTag;
   final long versionChangedAtMs;
   final Set<String> protectedPackages;
@@ -473,14 +477,28 @@ final class DrainAnomalyEngine {
                           long maxEvidenceAgeMs, boolean activeCall, boolean activeNavigation,
                           boolean activePlayback, boolean chargingBoundary,
                           String versionTag, long versionChangedAtMs, Set<String> protectedPackages) {
+   this(verifiedDelta, 0L, snapshotWallMs, snapshotWallMs, nowWallMs, maxEvidenceAgeMs,
+    activeCall, activeNavigation, activePlayback, false, chargingBoundary, "",
+    versionTag, versionChangedAtMs, protectedPackages);
+  }
+
+  CorrelatedEvidenceInput(BatteryStatsParser.Report verifiedDelta, long deltaStartWallMs, long deltaEndWallMs,
+                          long snapshotWallMs, long nowWallMs, long maxEvidenceAgeMs,
+                          boolean activeCall, boolean activeNavigation, boolean activePlayback,
+                          boolean liveContextUnknown, boolean chargingBoundary, String trackerRejectionCode,
+                          String versionTag, long versionChangedAtMs, Set<String> protectedPackages) {
    this.verifiedDelta = verifiedDelta;
+   this.deltaStartWallMs = deltaStartWallMs;
+   this.deltaEndWallMs = deltaEndWallMs;
    this.snapshotWallMs = snapshotWallMs;
    this.nowWallMs = nowWallMs;
    this.maxEvidenceAgeMs = maxEvidenceAgeMs > 0L ? maxEvidenceAgeMs : EvidenceValidator.MAX_EVIDENCE_AGE_MS;
    this.activeCall = activeCall;
    this.activeNavigation = activeNavigation;
    this.activePlayback = activePlayback;
+   this.liveContextUnknown = liveContextUnknown;
    this.chargingBoundary = chargingBoundary;
+   this.trackerRejectionCode = trackerRejectionCode == null ? "" : trackerRejectionCode;
    this.versionTag = versionTag == null ? "" : versionTag.trim();
    this.versionChangedAtMs = versionChangedAtMs;
    this.protectedPackages = protectedPackages == null ? Collections.emptySet() : protectedPackages;
@@ -530,27 +548,37 @@ final class DrainAnomalyEngine {
   }
  }
 
+ /** Pure-Java helper constructing CorrelatedEvidenceInput from an atomic EvidenceValidator.CorrelationSnapshot. */
+ static CorrelatedEvidenceInput buildInputFromSnapshot(EvidenceValidator.CorrelationSnapshot snap,
+                                                       long nowWallMs, long maxAgeMs,
+                                                       boolean activeCall, boolean activeNav,
+                                                       boolean activePlayback, boolean liveContextUnknown,
+                                                       String plusUltraVersionLabel, long versionChangedAtMs,
+                                                       Set<String> protectedPackages) {
+  if (snap == null) {
+   return new CorrelatedEvidenceInput(null, 0L, 0L, 0L, nowWallMs, maxAgeMs,
+    activeCall, activeNav, activePlayback, liveContextUnknown, false, "no_diff",
+    plusUltraVersionLabel, versionChangedAtMs, protectedPackages);
+  }
+  return new CorrelatedEvidenceInput(snap.verifiedDelta, snap.deltaStartWallMs, snap.deltaEndWallMs,
+   snap.deltaEndWallMs, nowWallMs, maxAgeMs,
+   activeCall, activeNav, activePlayback, liveContextUnknown, snap.chargingBoundary, snap.rejectionCode,
+   plusUltraVersionLabel, versionChangedAtMs, protectedPackages);
+ }
+
+ private static boolean intervalsOverlap(long s1, long e1, long s2, long e2) {
+  return s1 > 0L && e1 > s1 && s2 > 0L && e2 > s2 && e1 > s2 && s1 < e2;
+ }
+
  /**
   * Detects repeated anomalous screen-off/overnight drain strictly against earlier
   * non-overlapping comparable personal history (zero future leakage), correlates only
-  * verified single-app per-UID metrics, distinguishes active call/navigation/playback,
-  * and checks post-update regressions ONLY with an actual version boundary.
+  * temporally overlapping verified single-app per-UID metrics, never ascribes historical
+  * sessions from current live audio state, and checks Plus Ultra-only update boundaries.
   * Strictly observational — never triggers enforcement or blames shared/system/protected UIDs.
   */
  static RepeatedDrainFinding detectRepeatedScreenOffDrain(List<Model.Point> rows, long nowWallMs,
                                                           CorrelatedEvidenceInput ctx) {
-  if (ctx != null && (ctx.activeCall || ctx.activeNavigation || ctx.activePlayback)) {
-   String cType = ctx.activeCall ? CTX_CALL : (ctx.activeNavigation ? CTX_NAV : CTX_PLAYBACK);
-   String msg = ctx.activeCall
-    ? Lang.pick("Active call — skipped idle drain anomaly attribution.", "مكالمة نشطة — تم تخطي رصد شذوذ الخمول.")
-    : (ctx.activeNavigation
-       ? Lang.pick("Active/manual navigation guard — skipped idle drain anomaly attribution.", "حارس ملاحة نشط/يدوي — تم تخطي رصد شذوذ الخمول.")
-       : Lang.pick("Active media playback — skipped idle drain anomaly attribution.", "تشغيل وسائط نشط — تم تخطي رصد شذوذ الخمول."));
-   return new RepeatedDrainFinding(REPEAT_EXCLUDED, cType, 0, 0, -1, 0, "insufficient",
-    false, "", false, "active_context", Collections.emptyList(), Collections.emptyList(), 0,
-    msg, Lang.pick("Observational only — active user session is not abnormal idle drain.", "للمراقبة فقط — الجلسة النشطة ليست استنزاف خمول غير معتاد."));
-  }
-
   long cutoff = nowWallMs > 0L ? nowWallMs : Long.MAX_VALUE;
   List<Model.Point> clean = selectStrictlyEarlierNonOverlapping(rows, cutoff);
   ArrayList<Model.Point> idle = new ArrayList<>();
@@ -560,12 +588,29 @@ final class DrainAnomalyEngine {
     idle.add(p);
    }
   }
+  long liveGuardWindowStart = nowWallMs > 0L ? (nowWallMs - 15 * 60_000L) : 0L;
+  boolean liveActive = ctx != null && (ctx.activeCall || ctx.activeNavigation || ctx.activePlayback);
+  boolean liveUnknown = ctx != null && ctx.liveContextUnknown;
+
   if (idle.isEmpty()) {
-   return new RepeatedDrainFinding(REPEAT_INSUFFICIENT, CTX_UNKNOWN, 0, 0, -1, 0, "insufficient",
-    false, "", false, "no_idle_history", Collections.emptyList(), Collections.emptyList(), 0,
-    Lang.pick("Insufficient pure screen-off/overnight history for repeated drain analysis.",
-              "تاريخ إغلاق الشاشة/الليل الصافي غير كافٍ لتحليل الاستنزاف المتكرر."),
-    Lang.pick("Mixed/screen-on intervals are excluded from idle comparisons.", "تُستبعد الفترات المختلطة/المفتوحة من مقارنات الخمول."));
+   String cType = CTX_UNKNOWN;
+   String status = REPEAT_INSUFFICIENT;
+   String corrReason = "no_idle_history";
+   String msg = Lang.pick("Insufficient pure screen-off/overnight history for repeated drain analysis.",
+                          "تاريخ إغلاق الشاشة/الليل الصافي غير كافٍ لتحليل الاستنزاف المتكرر.");
+   if (liveActive) {
+    cType = ctx.activeCall ? CTX_CALL : (ctx.activeNavigation ? CTX_NAV : CTX_PLAYBACK);
+    status = REPEAT_EXCLUDED;
+    corrReason = "active_context";
+    msg = ctx.activeCall
+     ? Lang.pick("Active call right now — skipped live idle attribution.", "مكالمة نشطة الآن — تم تخطي نسبة الخمول.")
+     : (ctx.activeNavigation
+        ? Lang.pick("Active/manual navigation guard — skipped live idle attribution.", "حارس ملاحة نشط/يدوي — تم تخطي نسبة الخمول.")
+        : Lang.pick("Active media playback right now — skipped live idle attribution.", "تشغيل وسائط نشط الآن — تم تخطي نسبة الخمول."));
+   }
+   return new RepeatedDrainFinding(status, cType, 0, 0, -1, 0, "insufficient",
+    false, "", false, corrReason, Collections.emptyList(), Collections.emptyList(), 0,
+    msg, Lang.pick("Mixed/screen-on intervals are excluded from idle comparisons.", "تُستبعد الفترات المختلطة/المفتوحة من مقارنات الخمول."));
   }
 
   int startIdx = Math.max(0, idle.size() - MAX_RECENT_IDLE_CHECK);
@@ -575,6 +620,7 @@ final class DrainAnomalyEngine {
   double lastExcess = 0.0;
   String lastRegime = classifyRegime(idle.get(idle.size() - 1));
   String bestConf = "insufficient";
+  ArrayList<long[]> anomWindows = new ArrayList<>();
   for (int i = startIdx; i < idle.size(); i++) {
    Model.Point target = idle.get(i);
    // STRICT ZERO FUTURE LEAKAGE: evaluate against strictly earlier idle intervals only.
@@ -586,15 +632,27 @@ final class DrainAnomalyEngine {
    lastExcess = r.excessPctHr;
    lastRegime = classifyRegime(target);
    bestConf = r.confidence;
-   if (STATUS_ABNORMAL.equals(r.status)) anom++;
+   if (STATUS_ABNORMAL.equals(r.status)) {
+    anom++;
+    anomWindows.add(new long[]{target.timestamp - target.durationMin * 60_000L, target.timestamp});
+   }
   }
 
   String ctxType = REGIME_OVERNIGHT.equals(lastRegime) ? CTX_OVERNIGHT
    : (REGIME_SCREEN_OFF.equals(lastRegime) ? CTX_SCREEN_OFF : CTX_UNKNOWN);
+  long latestIdleEnd = idle.get(idle.size() - 1).timestamp;
+  boolean latestOverlapsLive = liveGuardWindowStart > 0L && latestIdleEnd >= liveGuardWindowStart;
+  // NEVER ascribe old historical intervals from current live audio state!
+  if (liveActive && latestOverlapsLive) {
+   ctxType = ctx.activeCall ? CTX_CALL : (ctx.activeNavigation ? CTX_NAV : CTX_PLAYBACK);
+  }
   String status = evalCnt == 0 ? REPEAT_INSUFFICIENT
    : (anom >= MIN_REPEAT_ANOMALIES ? REPEAT_REPEATED : (anom == 1 ? REPEAT_SINGLE : REPEAT_NORMAL));
+  if (liveActive && latestOverlapsLive && anom == 1) {
+   status = REPEAT_EXCLUDED;
+  }
 
-  // Post-update regression check ONLY with actual version boundary & enough comparable pre/post history.
+  // Post-update regression check ONLY for Plus Ultra itself with an actual recorded upgrade boundary.
   boolean postReg = false;
   String verNote = "";
   if (ctx != null && !ctx.versionTag.isEmpty() && ctx.versionChangedAtMs > 0L) {
@@ -603,7 +661,7 @@ final class DrainAnomalyEngine {
    int preN = 0, postN = 0;
    for (Model.Point p : idle) {
     long pStart = p.timestamp - p.durationMin * 60_000L;
-    if (pStart < ctx.versionChangedAtMs && p.timestamp > ctx.versionChangedAtMs) continue; // skip boundary-straddling
+    if (pStart < ctx.versionChangedAtMs && p.timestamp > ctx.versionChangedAtMs) continue;
     if (p.timestamp <= ctx.versionChangedAtMs) { preW += p.rate * p.durationMin; preM += p.durationMin; preN++; }
     else { postW += p.rate * p.durationMin; postM += p.durationMin; postN++; }
    }
@@ -615,32 +673,33 @@ final class DrainAnomalyEngine {
     if (diff >= Math.max(0.8, qMargin * 1.1) && (preRate <= 0.1 || postRate / preRate >= 1.4)) {
      postReg = true;
      verNote = String.format(Locale.US,
-      Lang.pick("Possible post-update regression (%s): %.2f vs %.2f pp/h (pre n=%d, post n=%d; observational).",
-                "اشتباه تراجع بعد التحديث (%s): %.2f مقابل %.2f نقطة/س (قبل n=%d، بعد n=%d؛ رصد فقط)."),
+      Lang.pick("Possible regression after Plus Ultra update (%s; self-update only, not other apps): %.2f vs %.2f pp/h (pre n=%d, post n=%d).",
+                "اشتباه تراجع بعد تحديث Plus Ultra فقط (%s؛ لا يشمل تحديثات التطبيقات الأخرى): %.2f مقابل %.2f نقطة/س (قبل n=%d، بعد n=%d)."),
       ctx.versionTag, postRate, preRate, preN, postN);
     } else {
      verNote = String.format(Locale.US,
-      Lang.pick("No post-update idle regression detected (%s: pre %.2f, post %.2f pp/h).",
-                "لا يوجد تراجع خمول بعد التحديث (%s: قبل %.2f، بعد %.2f نقطة/س)."),
+      Lang.pick("No idle regression after Plus Ultra update (%s; self-update only): pre %.2f, post %.2f pp/h.",
+                "لا يوجد تراجع خمول بعد تحديث Plus Ultra فقط (%s): قبل %.2f، بعد %.2f نقطة/س."),
       ctx.versionTag, preRate, postRate);
     }
    } else {
     verNote = String.format(Locale.US,
-     Lang.pick("Post-update check insufficient (%s: pre n=%d/%d, post n=%d/%d).",
-               "فحص ما بعد التحديث غير كافٍ (%s: قبل n=%d/%d، بعد n=%d/%d)."),
+     Lang.pick("Plus Ultra self-update check insufficient (%s; not other apps: pre n=%d/%d, post n=%d/%d).",
+               "فحص تحديث Plus Ultra فقط غير كافٍ (%s؛ لا يشمل التطبيقات الأخرى: قبل n=%d/%d، بعد n=%d/%d)."),
      ctx.versionTag, preN, MIN_PRE_UPDATE_IDLE, postN, MIN_POST_UPDATE_IDLE);
    }
   }
 
-  // Verified per-UID correlation (never blames shared/system/protected, truncated, stale, missing, or reset data).
+  // Verified, temporally overlapping per-UID correlation (never blames shared/system/protected/invalid/unrelated data).
   boolean corrAvail = false;
-  String corrReason = "no_verified_delta";
+  String corrReason = (ctx != null && !ctx.trackerRejectionCode.isEmpty()) ? ctx.trackerRejectionCode : "no_verified_delta";
   LinkedHashSet<String> signals = new LinkedHashSet<>();
   ArrayList<String> candidates = new ArrayList<>();
   int excludedUnsafe = 0;
 
   if (ctx != null && ctx.verifiedDelta != null && ctx.verifiedDelta.hasData()) {
    BatteryStatsParser.Report d = ctx.verifiedDelta;
+   boolean deltaTouchesLive = liveGuardWindowStart > 0L && ctx.deltaEndWallMs >= liveGuardWindowStart;
    if (ctx.chargingBoundary) corrReason = "charging_boundary";
    else if (d.truncated) corrReason = "truncated";
    else if (!d.deltaVerified || !EvidenceValidator.hasVerifiedEpoch(d)) corrReason = "unverified_or_reset";
@@ -648,37 +707,75 @@ final class DrainAnomalyEngine {
    else if (ctx.snapshotWallMs > 0L && ctx.nowWallMs > 0L
             && IntervalEngine.isSnapshotStale(ctx.snapshotWallMs, ctx.nowWallMs, ctx.maxEvidenceAgeMs)) {
     corrReason = "stale_snapshot";
+   } else if (liveActive && deltaTouchesLive) {
+    corrReason = "active_context";
+   } else if (liveUnknown && deltaTouchesLive) {
+    corrReason = "unknown_live_context";
    } else {
-    corrAvail = true;
-    corrReason = "ok";
-    double winHrs = d.timeOnBatteryMs / 3_600_000.0;
-    for (BatteryStatsParser.AppDrain ad : d.topApps) {
-     if (ad == null) continue;
-     boolean unsafeOwner = ad.sharedUid || ad.isSystemUid || !ad.restrictable
-      || ad.uidKind != UidResolver.KIND_APP
-      || ad.attributionScore < EvidenceValidator.MIN_AUTO_ATTRIBUTION
-      || AppPolicy.isCoreSystemProtected(ad.label)
-      || ctx.protectedPackages.contains(ad.label);
-     if (unsafeOwner) { excludedUnsafe++; continue; }
+    boolean hasDeltaSpan = ctx.deltaStartWallMs > 0L && ctx.deltaEndWallMs > ctx.deltaStartWallMs;
+    boolean overlapsAnomaly = false;
+    if (!anomWindows.isEmpty()) {
+     if (!hasDeltaSpan) {
+      corrReason = "missing_delta_window";
+     } else {
+      for (long[] aw : anomWindows) {
+       if (intervalsOverlap(ctx.deltaStartWallMs, ctx.deltaEndWallMs, aw[0], aw[1])) {
+        overlapsAnomaly = true;
+        break;
+       }
+      }
+      if (!overlapsAnomaly) corrReason = "temporally_unrelated";
+     }
+    } else if (hasDeltaSpan) {
+     // No anomalous idle interval to attribute -> allow general correlation only when explicitly overlapping latest idle
+     Model.Point lastIdle = idle.get(idle.size() - 1);
+     long liStart = lastIdle.timestamp - lastIdle.durationMin * 60_000L;
+     if (intervalsOverlap(ctx.deltaStartWallMs, ctx.deltaEndWallMs, liStart, lastIdle.timestamp)) {
+      overlapsAnomaly = true;
+     } else {
+      corrReason = "temporally_unrelated";
+     }
+    } else {
+     corrReason = "missing_delta_window";
+    }
 
-     boolean hasWl = BatteryStatsParser.isMetricUsable(ad.wakelockState) && ad.wakelockMs >= 5 * 60_000L;
-     boolean hasAlarm = BatteryStatsParser.isMetricUsable(ad.alarmState) && ad.alarmWakeups >= 10;
-     boolean hasJob = BatteryStatsParser.isMetricUsable(ad.jobState) && ad.jobCount >= 10;
-     boolean hasEnergy = BatteryStatsParser.isMetricUsable(ad.energyState) && ad.mah >= 5.0 && (ad.mah / Math.max(0.25, winHrs)) >= 2.0;
+    if (overlapsAnomaly) {
+     corrAvail = true;
+     corrReason = "ok";
+     double winHrs = d.timeOnBatteryMs / 3_600_000.0;
+     for (BatteryStatsParser.AppDrain ad : d.topApps) {
+      if (ad == null) continue;
+      boolean unsafeOwner = ad.sharedUid || ad.isSystemUid || !ad.restrictable
+       || ad.uidKind != UidResolver.KIND_APP
+       || ad.attributionScore < EvidenceValidator.MIN_AUTO_ATTRIBUTION
+       || AppPolicy.isCoreSystemProtected(ad.label)
+       || ctx.protectedPackages.contains(ad.label);
+      if (unsafeOwner) { excludedUnsafe++; continue; }
 
-     if (hasWl) signals.add("wakelock");
-     if (hasAlarm) signals.add("alarm");
-     if (hasJob) signals.add("job");
-     if (hasEnergy) signals.add("energy");
-     if ((hasWl || hasAlarm || hasJob || hasEnergy) && candidates.size() < 5) {
-      candidates.add(ad.label);
+      boolean hasWl = BatteryStatsParser.isMetricUsable(ad.wakelockState) && ad.wakelockMs >= 5 * 60_000L;
+      boolean hasAlarm = BatteryStatsParser.isMetricUsable(ad.alarmState) && ad.alarmWakeups >= 10;
+      boolean hasJob = BatteryStatsParser.isMetricUsable(ad.jobState) && ad.jobCount >= 10;
+      boolean hasEnergy = BatteryStatsParser.isMetricUsable(ad.energyState) && ad.mah >= 5.0 && (ad.mah / Math.max(0.25, winHrs)) >= 2.0;
+
+      if (hasWl) signals.add("wakelock");
+      if (hasAlarm) signals.add("alarm");
+      if (hasJob) signals.add("job");
+      if (hasEnergy) signals.add("energy");
+      if ((hasWl || hasAlarm || hasJob || hasEnergy) && candidates.size() < 5) {
+       candidates.add(ad.label);
+      }
      }
     }
    }
   }
 
   String msg;
-  if (REPEAT_REPEATED.equals(status)) {
+  if (REPEAT_EXCLUDED.equals(status)) {
+   msg = String.format(Locale.US,
+    Lang.pick("Recent interval overlapped active %s — excluded from idle anomaly attribution.",
+              "الفترة الأخيرة تداخلت مع %s — استُبعدت من نسبة شذوذ الخمول."),
+    ctxTypeLabel(ctxType));
+  } else if (REPEAT_REPEATED.equals(status)) {
    msg = String.format(Locale.US,
     Lang.pick("Repeated anomalous %s drain: %d/%d recent intervals above baseline (latest %+.2f pp/h vs %.2f).",
               "استنزاف %s غير معتاد متكرر: %d/%d فترات أخيرة فوق خط الأساس (الأخيرة %+.2f نقطة/س مقابل %.2f)."),
@@ -699,8 +796,8 @@ final class DrainAnomalyEngine {
   }
 
   String uncNote = Lang.pick(
-   "Observational only — no enforcement, no causal claim; shared/system/protected UIDs and invalid reports excluded.",
-   "للمراقبة فقط — بدون تقييد أو ادعاء سببية؛ تم استبعاد UIDs المشتركة/النظام/المحمية والتقارير غير الصالحة.");
+   "Observational only — no enforcement, no causal claim; live audio state never relabels older history.",
+   "للمراقبة فقط — بدون تقييد أو ادعاء سببية؛ حالة الصوت الحالية لا تغيّر تصنيف الفترات القديمة.");
   return new RepeatedDrainFinding(status, ctxType, anom, evalCnt, lastMed, lastExcess, bestConf,
    postReg, verNote, corrAvail, corrReason, new ArrayList<>(signals), candidates, excludedUnsafe, msg, uncNote);
  }

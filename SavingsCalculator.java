@@ -128,6 +128,7 @@ class SavingsCalculator {
  static final String IMPACT_INSUFFICIENT = "insufficient";
 
  static final class ActionImpactReport {
+  final String sourceLabel;           // "ai_action" or "manual_tip"
   final String outcome;               // improved / regressed / mixed / no_change / insufficient
   final String confidence;            // high / moderate / low / insufficient
   final String confidenceLabel;
@@ -141,6 +142,8 @@ class SavingsCalculator {
   final int rejectedOverlapCount;
   final int rejectedBoundaryCount;
   final int rejectedConfoundedCount;
+  final int rejectedFutureCount;
+  final int rejectedOtherInterventionCount;
   final double beforePctHr;           // -1 if insufficient
   final double afterPctHr;            // -1 if insufficient
   final double deltaPctHr;            // before - after (positive = lower drain), 0 if insufficient
@@ -158,6 +161,22 @@ class SavingsCalculator {
                      double beforePctHr, double afterPctHr, double deltaPctHr,
                      double coveragePct, double selfDrainMah,
                      String stratumSummary, String disclaimer) {
+   this("manual_tip", outcome, confidence, confidenceLabel,
+    beforeIntervals, afterIntervals, beforeMin, afterMin, matchedWeightMin, matchedStrata,
+    rejectedDuplicateCount, rejectedOverlapCount, rejectedBoundaryCount, rejectedConfoundedCount,
+    0, 0, beforePctHr, afterPctHr, deltaPctHr, coveragePct, selfDrainMah, stratumSummary, disclaimer);
+  }
+
+  ActionImpactReport(String sourceLabel, String outcome, String confidence, String confidenceLabel,
+                     int beforeIntervals, int afterIntervals, long beforeMin, long afterMin,
+                     long matchedWeightMin, int matchedStrata,
+                     int rejectedDuplicateCount, int rejectedOverlapCount,
+                     int rejectedBoundaryCount, int rejectedConfoundedCount,
+                     int rejectedFutureCount, int rejectedOtherInterventionCount,
+                     double beforePctHr, double afterPctHr, double deltaPctHr,
+                     double coveragePct, double selfDrainMah,
+                     String stratumSummary, String disclaimer) {
+   this.sourceLabel = (sourceLabel == null || sourceLabel.isEmpty()) ? "manual_tip" : sourceLabel;
    this.outcome = outcome;
    this.confidence = confidence;
    this.confidenceLabel = confidenceLabel;
@@ -171,6 +190,8 @@ class SavingsCalculator {
    this.rejectedOverlapCount = rejectedOverlapCount;
    this.rejectedBoundaryCount = rejectedBoundaryCount;
    this.rejectedConfoundedCount = rejectedConfoundedCount;
+   this.rejectedFutureCount = rejectedFutureCount;
+   this.rejectedOtherInterventionCount = rejectedOtherInterventionCount;
    this.beforePctHr = beforePctHr;
    this.afterPctHr = afterPctHr;
    this.deltaPctHr = deltaPctHr;
@@ -182,35 +203,75 @@ class SavingsCalculator {
   }
  }
 
+ /** Backward-compatible 3-arg wrapper (labels source as "manual_tip"). */
+ static ActionImpactReport evaluateMatchedImpact(List<Model.Point> rows, long appliedAtMs, double selfDrainMahMeasured) {
+  return evaluateMatchedImpact(rows, appliedAtMs, Long.MAX_VALUE, Collections.emptyList(), "manual_tip", selfDrainMahMeasured);
+ }
+
  /**
   * Evaluates matched non-overlapping before/after intervals controlling for screen state,
   * network type, temperature band, time-of-day, and usage intensity.
-  * Deduplicates rows, rejects overlapping/boundary/confounded intervals, surfaces mixed
-  * outcomes explicitly, preserves measured self-drain (or -1 when unmeasured), and never
-  * makes causal claims.
+  * - Rejects intervals past {@code evalCutoffMs} (strict zero future leakage).
+  * - Rejects intervals overlapping or lying across any other intervention timestamp.
+  * - Deduplicates rows, surfaces mixed outcomes explicitly, preserves measured self-drain
+  *   (or -1 when unmeasured), and never makes causal claims.
   */
- static ActionImpactReport evaluateMatchedImpact(List<Model.Point> rows, long appliedAtMs, double selfDrainMahMeasured) {
+ static ActionImpactReport evaluateMatchedImpact(List<Model.Point> rows, long appliedAtMs,
+                                                 long evalCutoffMs, List<Long> otherInterventionTs,
+                                                 String sourceLabel, double selfDrainMahMeasured) {
+  String src = (sourceLabel == null || sourceLabel.isEmpty()) ? "manual_tip" : sourceLabel;
   double selfMah = (Double.isFinite(selfDrainMahMeasured) && selfDrainMahMeasured >= 0.0) ? selfDrainMahMeasured : -1.0;
   String disc = Lang.pick(
    "Observational matched comparison only (non-overlapping, within 14 days). Does not prove causation.",
    "مقارنة رصدية متطابقة فقط (غير متداخلة، خلال 14 يومًا). لا تثبت السببية.");
   if (rows == null || rows.isEmpty() || appliedAtMs <= 0L) {
-   return new ActionImpactReport(IMPACT_INSUFFICIENT, "insufficient", Lang.pick("Insufficient data", "بيانات غير كافية"),
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, selfMah, "", disc);
+   return new ActionImpactReport(src, IMPACT_INSUFFICIENT, "insufficient", Lang.pick("Insufficient data", "بيانات غير كافية"),
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, selfMah, "", disc);
+  }
+  long cutoff = evalCutoffMs > 0L ? evalCutoffMs : Long.MAX_VALUE;
+  if (appliedAtMs > cutoff) {
+   return new ActionImpactReport(src, IMPACT_INSUFFICIENT, "insufficient", Lang.pick("Insufficient data", "بيانات غير كافية"),
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, selfMah,
+    Lang.pick("Intervention timestamp is after evaluation cutoff.", "وقت الإجراء بعد حد التقييم."), disc);
   }
 
-  int dupCnt = 0, overlapCnt = 0, boundaryCnt = 0, confoundCnt = 0;
+  // Compute nearest bounding other interventions to isolate this single intervention cleanly.
+  long prevOther = Long.MIN_VALUE;
+  long nextOther = Long.MAX_VALUE;
+  ArrayList<Long> validOthers = new ArrayList<>();
+  if (otherInterventionTs != null) {
+   for (Long ot : otherInterventionTs) {
+    if (ot == null || ot <= 0L || ot == appliedAtMs || ot > cutoff) continue;
+    validOthers.add(ot);
+    if (ot < appliedAtMs && ot > prevOther) prevOther = ot;
+    if (ot > appliedAtMs && ot < nextOther) nextOther = ot;
+   }
+  }
+
+  int dupCnt = 0, overlapCnt = 0, boundaryCnt = 0, confoundCnt = 0, futureCnt = 0, otherIntCnt = 0;
   HashSet<String> seen = new HashSet<>();
   ArrayList<Model.Point> dedup = new ArrayList<>(rows.size());
   for (Model.Point p : rows) {
    if (p == null || !p.isValidSample() || p.durationMin <= 0 || p.durationMin > 120 || p.timestamp <= 0L) {
     confoundCnt++; continue;
    }
+   if (p.timestamp > cutoff) { futureCnt++; continue; }
    String dk = p.timestamp + ":" + p.durationMin + ":" + p.levelStart + ":" + p.levelEnd + ":" + Math.round(p.rate * 100.0);
    if (!seen.add(dk)) { dupCnt++; continue; }
    if (Math.abs(p.timestamp - appliedAtMs) > 14L * 86_400_000L) continue;
    long start = p.timestamp - p.durationMin * 60_000L;
    if (start < appliedAtMs && p.timestamp > appliedAtMs) { boundaryCnt++; continue; }
+
+   boolean hitsOther = false;
+   if (prevOther > Long.MIN_VALUE && p.timestamp <= appliedAtMs && start < prevOther) hitsOther = true;
+   if (nextOther < Long.MAX_VALUE && start >= appliedAtMs && p.timestamp > nextOther) hitsOther = true;
+   if (!hitsOther) {
+    for (long ot : validOthers) {
+     if (start < ot && p.timestamp > ot) { hitsOther = true; break; }
+    }
+   }
+   if (hitsOther) { otherIntCnt++; continue; }
+
    if (p.mixedFlag != 0 || p.netType < 0 || p.netType > 2 || !Double.isFinite(p.tempC)) {
     confoundCnt++; continue;
    }
@@ -287,9 +348,9 @@ class SavingsCalculator {
   int minN = Math.min(bCnt, aCnt);
   if (matchedStrata == 0 || minN < 4 || wTotal < 120L) {
    double cov = totalEligibleMin > 0L ? (wTotal * 100.0) / totalEligibleMin : 0.0;
-   return new ActionImpactReport(IMPACT_INSUFFICIENT, "insufficient", Lang.pick("Insufficient data", "بيانات غير كافية"),
+   return new ActionImpactReport(src, IMPACT_INSUFFICIENT, "insufficient", Lang.pick("Insufficient data", "بيانات غير كافية"),
     bCnt, aCnt, bMinTot, aMinTot, wTotal, matchedStrata,
-    dupCnt, overlapCnt, boundaryCnt, confoundCnt,
+    dupCnt, overlapCnt, boundaryCnt, confoundCnt, futureCnt, otherIntCnt,
     -1, -1, 0, cov, selfMah,
     Lang.pick("Need ≥4 matched non-overlapping intervals before & after (≥120 min) controlling screen, network, temp & usage.",
               "يلزم ≥4 فترات متطابقة غير متداخلة قبل وبعد (≥120 د) مع ضبط الشاشة والشبكة والحرارة والاستخدام."),
@@ -298,7 +359,7 @@ class SavingsCalculator {
 
   double bAvg = bWeighted / wTotal;
   double aAvg = aWeighted / wTotal;
-  double delta = bAvg - aAvg; // positive = lower drain after
+  double delta = bAvg - aAvg;
   double cov = totalEligibleMin > 0L ? Math.min(100.0, (wTotal * 2.0 * 100.0) / totalEligibleMin) : 0.0;
 
   String outcome;
@@ -318,9 +379,9 @@ class SavingsCalculator {
              "%d فئات متطابقة (%d تحسّن، %d تراجع) • تغطية %.0f%%"),
    matchedStrata, impStrata, regStrata, cov);
 
-  return new ActionImpactReport(outcome, conf, confLbl,
+  return new ActionImpactReport(src, outcome, conf, confLbl,
    bCnt, aCnt, bMinTot, aMinTot, wTotal, matchedStrata,
-   dupCnt, overlapCnt, boundaryCnt, confoundCnt,
+   dupCnt, overlapCnt, boundaryCnt, confoundCnt, futureCnt, otherIntCnt,
    bAvg, aAvg, delta, cov, selfMah, sSum, disc);
  }
 }
