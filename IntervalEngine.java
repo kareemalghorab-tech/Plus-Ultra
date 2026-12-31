@@ -112,6 +112,24 @@ class IntervalEngine {
  }
 
  /**
+  * Separates measured Wi-Fi vs mobile, returning 4G/5G ONLY when explicitly observed,
+  * and mixed/unknown otherwise. Never fabricates cellular generation.
+  */
+ static String classifyRadioLabel(int netType, String observedCellGen, boolean mixedTransport) {
+  if (mixedTransport || netType == NET_MIXED) return "mixed";
+  if (netType == NET_WIFI) return "wifi";
+  if (netType == NET_OFFLINE) return "offline";
+  if (netType == NET_CELLULAR) {
+   if ("5G".equals(observedCellGen)) return "cell_5g";
+   if ("4G".equals(observedCellGen)) return "cell_4g";
+   if ("3G".equals(observedCellGen)) return "cell_3g";
+   if ("2G".equals(observedCellGen)) return "cell_2g";
+   return "cell";
+  }
+  return "unknown";
+ }
+
+ /**
   * Evaluates a discharging interval strictly rejecting charging bursts, reboots,
   * backward clock changes, counter resets, and impossible spikes.
   */

@@ -149,6 +149,56 @@ class DiagnosticZipExporter {
    escJson(idr.verdict), escJson(idr.summaryAr));
  }
 
+ /**
+  * Pure-Java privacy-safe ai_predictions.json builder (3.4C).
+  * Includes sample coverage, strictly-prior matched forecast uncertainty, live error stats,
+  * and aggregated closed-loop action outcomes. Never includes package names, UIDs, or
+  * unsupported savings claims.
+  */
+ static String buildAiPredictionsJson(int autopilotLevel, boolean emergencyStop, boolean navGuardActive,
+                                      IntervalEngine.Summary s24,
+                                      ForecastEngine.CalibratedUncertainty cal,
+                                      ForecastEngine.LiveStats live,
+                                      ForecastEngine.OutcomeCounts outcomes,
+                                      boolean privacyRedact) {
+  int totalSamples = s24 != null ? s24.totalSamples : 0;
+  int totalMin = s24 != null ? s24.totalMin : 0;
+  int onMin = s24 != null ? s24.screenOnMin : 0;
+  int offMin = s24 != null ? s24.screenOffMin : 0;
+  int mixMin = s24 != null ? s24.mixedMin : 0;
+  int wifiMin = s24 != null ? s24.wifiMin : 0;
+  int cellMin = s24 != null ? s24.cellMin : 0;
+  String calStatus = cal != null ? cal.status : "insufficient";
+  String calStratum = cal != null ? cal.stratumUsed : "none";
+  int calN = cal != null ? cal.priorMatchedCount : 0;
+  double calMae = cal != null ? cal.mae : -1.0;
+  double calBias = (cal != null && cal.sufficient) ? cal.bias : Double.NaN;
+  double calP80 = cal != null ? cal.p80AbsError : -1.0;
+  int liveN = live != null ? live.count : 0;
+  double liveMae = live != null ? live.mae : -1.0;
+  double liveBias = (live != null && live.mae >= 0) ? live.bias : Double.NaN;
+  int oTotal = outcomes != null ? outcomes.total : 0;
+  int oApplied = outcomes != null ? outcomes.applied : 0;
+  int oKept = outcomes != null ? outcomes.kept : 0;
+  int oRb = outcomes != null ? outcomes.rolledBack : 0;
+  int oUnk = outcomes != null ? outcomes.unknown : 0;
+  int oMm = outcomes != null ? outcomes.identityMismatch : 0;
+  int oUndo = outcomes != null ? outcomes.undo : 0;
+  return String.format(Locale.US,
+   "{\n  \"autopilotLevel\": %d,\n  \"emergencyStop\": %s,\n  \"manualNavGuardActive\": %s,\n  \"privacyRedacted\": %s,\n"
+   + "  \"sampleCoverage24h\": {\"intervals\": %d, \"totalMin\": %d, \"screenOnMin\": %d, \"screenOffMin\": %d, \"mixedMin\": %d, \"wifiMin\": %d, \"cellMin\": %d},\n"
+   + "  \"forecastCalibration\": {\"status\": \"%s\", \"stratum\": \"%s\", \"priorMatchedCount\": %d, \"maePctHr\": %s, \"biasPctHr\": %s, \"p80AbsErrorPctHr\": %s, \"estimateOnly\": true},\n"
+   + "  \"liveForecastErrors\": {\"count\": %d, \"maePctHr\": %s, \"biasPctHr\": %s},\n"
+   + "  \"actionOutcomes\": {\"total\": %d, \"applied\": %d, \"kept\": %d, \"rolledBack\": %d, \"unknown\": %d, \"identityMismatch\": %d, \"undo\": %d},\n"
+   + "  \"savingsClaim\": \"none_without_device_validation\"\n}\n",
+   autopilotLevel, emergencyStop, navGuardActive, privacyRedact,
+   totalSamples, totalMin, onMin, offMin, mixMin, wifiMin, cellMin,
+   escJson(calStatus), escJson(calStratum), calN,
+   value(calMae), Double.isFinite(calBias) ? String.format(Locale.US, "%.3f", calBias) : "null", value(calP80),
+   liveN, value(liveMae), Double.isFinite(liveBias) ? String.format(Locale.US, "%.3f", liveBias) : "null",
+   oTotal, oApplied, oKept, oRb, oUnk, oMm, oUndo);
+ }
+
  /** Pure-Java helper: builds optimizer_actions.json with redaction in privacy mode. */
  static String buildOptimizerActionsJson(String diagLog, boolean privacyRedact) {
   return "{\"diagLog\":\"" + (privacyRedact ? "redacted" : escJson(diagLog)) + "\"}\n";
@@ -271,8 +321,19 @@ class DiagnosticZipExporter {
     buildOptimizerActionsJson(DiagLog.read(c), privacyRedactApps));
 
    put(zos, privacyRedactApps, "PulseK-Diagnostics/experiments.json", "{\"count\":" + ExperimentStore.loadAll(c).size() + "}\n");
+   ForecastEngine.ErrorLog fcLog = ForecastEngine.ErrorLog.deserialize(Main.prefs(c).getString("forecast_history_state", ""));
+   String fcRegime = (snap != null && snap.screenOn == 0) ? DrainAnomalyEngine.REGIME_SCREEN_OFF
+    : ((snap != null && snap.screenOn == 1) ? DrainAnomalyEngine.REGIME_SCREEN_ON : DrainAnomalyEngine.REGIME_UNKNOWN);
+   String fcNet = snap == null ? "unknown"
+    : (snap.networkType == 1 ? "wifi" : (snap.networkType == 2 ? "cell" : (snap.networkType == 0 ? "offline" : "unknown")));
+   ForecastEngine.CalibratedUncertainty fcCal = fcLog.calibrateFor(nowWall, fcRegime, fcNet, -1);
+   ForecastEngine.OutcomeCounts fcOutcomes = ForecastEngine.summarizeOutcomes(Store.get(c).loadRecentAutopilotEvents(200));
    put(zos, privacyRedactApps, "PulseK-Diagnostics/ai_predictions.json",
-    "{\"autopilotLevel\":" + Main.prefs(c).getInt("autopilot_level", 1) + ",\"emergencyStop\":" + Main.prefs(c).getBoolean("autopilot_stop", false) + "}\n");
+    buildAiPredictionsJson(
+     Main.prefs(c).getInt("autopilot_level", 1),
+     Main.prefs(c).getBoolean("autopilot_stop", false),
+     Saver.isNavigationGuardActive(c, nowWall),
+     s24, fcCal, fcLog.stats(), fcOutcomes, privacyRedactApps));
 
    if (includeRawDumps && !privacyRedactApps) {
     put(zos, false, "PulseK-Diagnostics/measurements.json", DataCodec.toJson(rows));

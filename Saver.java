@@ -100,8 +100,28 @@ class Saver {
  static String statsFreshnessCode(long nowWallMs){
   return BatteryStatsParser.freshnessCode(statsWallTime, nowWallMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS, false);
  }
+ static final String PREF_NAV_GUARD_UNTIL = "nav_guard_until_ms";
  static void setNavigationActive(boolean active){navigationActive=active;}
  static boolean isNavigationActive(){return navigationActive;}
+ static long navGuardUntilMs(Context c){
+  return Main.prefs(c).getLong(PREF_NAV_GUARD_UNTIL, 0L);
+ }
+ static void setNavigationGuardFor(Context c, long durationMs){
+  long until = ScreenOffOptimizer.computeNavGuardExpiry(System.currentTimeMillis(), durationMs);
+  SharedPreferences.Editor ed = Main.prefs(c).edit();
+  if (until > 0L) ed.putLong(PREF_NAV_GUARD_UNTIL, until);
+  else ed.remove(PREF_NAV_GUARD_UNTIL);
+  ed.apply();
+ }
+ static boolean isNavigationGuardActive(Context c, long nowWallMs){
+  if (navigationActive) return true;
+  if (c == null) return false;
+  SharedPreferences sp = Main.prefs(c);
+  long until = sp.getLong(PREF_NAV_GUARD_UNTIL, 0L);
+  if (ScreenOffOptimizer.isNavGuardActive(until, nowWallMs)) return true;
+  if (until > 0L) sp.edit().remove(PREF_NAV_GUARD_UNTIL).apply();
+  return false;
+ }
 
  static synchronized void setCachedStats(BatteryStatsParser.Report r) {
   long nowElapsed=android.os.SystemClock.elapsedRealtime();
@@ -445,7 +465,7 @@ class Saver {
    if(startOff!=prevOff) p.edit().putLong("off_since",startOff).apply();
    boolean activeCall = false;
    boolean activeMedia = false;
-   boolean activeNav = isNavigationActive();
+   boolean activeNav = isNavigationGuardActive(c, nowMs);
    boolean audioUnavailable = false;
    boolean checkGuard = !ending && !plugged
     && profile.id != PowerMode.PERFORMANCE && profile.id != PowerMode.GAMING;

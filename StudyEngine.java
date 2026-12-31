@@ -261,7 +261,7 @@ class StudyEngine {
    r.recommendedTips.add("mobile_data_idle_off");
    r.recommendedTips.add("manual_5g_4g");
    r.recommendedTips.add("manual_nearby_scan");
-   r.headline = String.format(Locale.US, Lang.pick("Mobile data drain is %.1f pp/h higher than Wi-Fi — 4G and disabling mobile data always active are recommended.","استهلاكك على بيانات الهاتف أعلى بـ %.1f نقطة/س من Wi-Fi — يوصى بـ 4G وإيقاف بقاء البيانات نشطة."), cellPenalty);
+   r.headline = String.format(Locale.US, Lang.pick("Mobile data drain is %.1f pp/h higher than Wi-Fi (radio gen unobserved) — if using 5G, consider 4G/LTE and disabling mobile data always active.","استهلاكك على بيانات الهاتف أعلى بـ %.1f نقطة/س من Wi-Fi (جيل الشبكة غير مرصود) — إن كنت على 5G فكّر في 4G/LTE وإيقاف بقاء البيانات نشطة."), cellPenalty);
   } else if (r.standbyCount >= 2 && r.standbyAvg >= 2.5) {
    r.dominantSource = "standby";
    r.recommendedTips.add("app_standby_on");

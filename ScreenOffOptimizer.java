@@ -24,13 +24,32 @@ class ScreenOffOptimizer {
   }
  }
 
+ static final long MAX_NAV_GUARD_MS = 8L * 3_600_000L;
+
+ static long computeNavGuardExpiry(long nowWallMs, long durationMs) {
+  if (nowWallMs <= 0L || durationMs <= 0L) return 0L;
+  long clamped = Math.min(durationMs, MAX_NAV_GUARD_MS);
+  return nowWallMs + clamped;
+ }
+
+ static boolean isNavGuardActive(long untilWallMs, long nowWallMs) {
+  return untilWallMs > 0L && nowWallMs > 0L
+   && nowWallMs < untilWallMs
+   && (untilWallMs - nowWallMs) <= MAX_NAV_GUARD_MS;
+ }
+
+ static long navGuardRemainingMin(long untilWallMs, long nowWallMs) {
+  if (!isNavGuardActive(untilWallMs, nowWallMs)) return 0L;
+  return Math.max(1L, ((untilWallMs - nowWallMs) + 59_999L) / 60_000L);
+ }
+
  static boolean isIdleGuardActive(boolean activeCall, boolean activeMedia, boolean activeNav, boolean audioUnavailable) {
   return activeCall || activeMedia || activeNav || audioUnavailable;
  }
 
  static String activeGuardReason(boolean activeCall, boolean activeMedia, boolean activeNav, boolean audioUnavailable) {
   if (activeCall) return Lang.pick("Active call — pausing idle restrictions.","مكالمة نشطة — إيقاف قيود الخمول مؤقتًا.");
-  if (activeNav) return Lang.pick("Active navigation — pausing idle restrictions.","ملاحة نشطة — إيقاف قيود الخمول مؤقتًا.");
+  if (activeNav) return Lang.pick("Active/manual navigation guard — pausing idle restrictions.","حارس الملاحة النشط/اليدوي — إيقاف قيود الخمول مؤقتًا.");
   if (activeMedia) return Lang.pick("Active media playback — pausing idle restrictions.","تشغيل وسائط نشط — إيقاف قيود الخمول مؤقتًا.");
   if (audioUnavailable) return Lang.pick("Audio state unavailable — pausing idle restrictions safely.","حالة الصوت غير متاحة — إيقاف قيود الخمول احتياطيًا.");
   return "";

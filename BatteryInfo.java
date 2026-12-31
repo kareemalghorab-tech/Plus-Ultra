@@ -21,6 +21,7 @@ class BatteryInfo {
   int networkType = -1;  // -1 unknown, 0 offline, 1 wifi, 2 cellular
   int wifiRssi = Integer.MIN_VALUE;
   int cellSignalLevel = -1; // 0..4
+  String cellGen = "unknown"; // "4G", "5G", "3G", "2G", or "unknown" (never guessed)
   int cycleCount = -1;   // Android 14+ EXTRA_CYCLE_COUNT
 
   double powerWatts() {
@@ -82,8 +83,10 @@ class BatteryInfo {
   String networkLabel() {
    if (networkType == 1) return wifiRssi != Integer.MIN_VALUE ? ("Wi-Fi (" + wifiRssi + " dBm)") : "Wi-Fi";
    if (networkType == 2) {
-    if (cellSignalLevel >= 0) return Lang.pick("Mobile data (","بيانات (") + cellSignalLevel + "/4" + (cellSignalLevel <= 1 ? Lang.pick(" weak"," ضعيفة") : "") + ")";
-    return Lang.pick("Mobile data","بيانات الهاتف");
+    String gen = ("4G".equals(cellGen) || "5G".equals(cellGen) || "3G".equals(cellGen) || "2G".equals(cellGen))
+     ? (" " + cellGen) : "";
+    if (cellSignalLevel >= 0) return Lang.pick("Mobile data","بيانات") + gen + " (" + cellSignalLevel + "/4" + (cellSignalLevel <= 1 ? Lang.pick(" weak"," ضعيفة") : "") + ")";
+    return Lang.pick("Mobile data","بيانات الهاتف") + gen;
    }
    if (networkType == 0) return Lang.pick("Offline","بدون اتصال");
    return Lang.pick("Unknown","غير معروف");
@@ -177,6 +180,13 @@ class BatteryInfo {
     if (tm != null && Build.VERSION.SDK_INT >= 29) {
      android.telephony.SignalStrength ss = tm.getSignalStrength();
      if (ss != null) s.cellSignalLevel = ss.getLevel();
+     // Opportunistic read only; never adds permissions or guesses 4G/5G if denied.
+     try {
+      int dataType = tm.getDataNetworkType();
+      s.cellGen = DrainAnomalyEngine.mapDataNetworkGen(dataType);
+     } catch (RuntimeException ignored) {
+      s.cellGen = "unknown";
+     }
     }
    } catch (Exception ignored) {
    }

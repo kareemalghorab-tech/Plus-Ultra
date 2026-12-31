@@ -63,6 +63,27 @@ public class Phase34AAndroidTest {
   ok(sleepJson.contains("\"screenOffAdequate\":true"), "sleep.json includes screenOffAdequate true");
   ok(sleepJson.contains("\"idleWarning\":false"), "sleep.json sets idleWarning false for 60% overall vs 88% off");
 
+  // 4) privacy-safe ai_predictions.json (3.4C)
+  ForecastEngine.CalibratedUncertainty cal = ForecastEngine.calibrateFromStrictlyPrior(
+   1_800_000_000_000L, "screen_off", "wifi", 1.2, Collections.emptyList());
+  ForecastEngine.LiveStats live = new ForecastEngine.LiveStats(4, 0.45, 0.55, 0.1, 0, -1);
+  ForecastEngine.OutcomeCounts oc = new ForecastEngine.OutcomeCounts(5, 2, 1, 1, 1, 0, 1);
+  String aiJson = DiagnosticZipExporter.buildAiPredictionsJson(1, false, true, s24, cal, live, oc, true);
+  ok(aiJson.contains("\"manualNavGuardActive\": true"), "ai_predictions.json includes nav guard state");
+  ok(aiJson.contains("\"privacyRedacted\": true"), "ai_predictions.json marks privacyRedacted");
+  ok(aiJson.contains("\"intervals\": 10") && aiJson.contains("\"screenOffMin\": 400"), "ai_predictions.json includes coverage");
+  ok(aiJson.contains("\"status\": \"insufficient\""), "ai_predictions.json reports cold-start insufficient honestly");
+  ok(aiJson.contains("\"kept\": 1") && aiJson.contains("\"rolledBack\": 1") && aiJson.contains("\"undo\": 1"),
+   "ai_predictions.json includes aggregated action outcomes");
+  ok(aiJson.contains("\"savingsClaim\": \"none_without_device_validation\""),
+   "ai_predictions.json makes no unsupported savings claim");
+  ok(!aiJson.contains("com."), "privacy ai_predictions.json leaks zero package names");
+
+  // 5) Version bump & SQLite v9 compatibility
+  ok("3.4-beta".equals(AppVersion.name(null)), "AppVersion fallback name is 3.4-beta");
+  ok(AppVersion.code(null) == 18L, "AppVersion fallback code is 18");
+  ok(Store.DB_VERSION == 9, "SQLite schema compatibility stays v9");
+
   System.out.println("Phase34AAndroidTest passed " + passed + " checks");
  }
 }

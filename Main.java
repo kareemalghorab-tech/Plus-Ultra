@@ -447,7 +447,11 @@ public class Main extends Activity {
    if (fcStart == oldTime && est >= 0.0) {
     ForecastEngine.PendingForecast pending = new ForecastEngine.PendingForecast(fcStart, oldLevel, est, estSigma, estModel);
     ForecastEngine.ErrorLog fcLog = getForecastErrorLog(c);
-    if (fcLog.recordIfCompatible(pending, oldTime, now, ir, rate)) {
+    String fcRegime = mixed == 1 ? DrainAnomalyEngine.REGIME_MIXED
+     : (effScreen == 0 ? ((startHour >= 0 && startHour <= 6) ? DrainAnomalyEngine.REGIME_OVERNIGHT : DrainAnomalyEngine.REGIME_SCREEN_OFF)
+     : (effScreen == 1 ? DrainAnomalyEngine.REGIME_SCREEN_ON : DrainAnomalyEngine.REGIME_UNKNOWN));
+    String fcNet = IntervalEngine.classifyRadioLabel(ir.networkClass, "unknown", ir.networkClass == IntervalEngine.NET_MIXED);
+    if (fcLog.recordIfCompatible(pending, oldTime, now, ir, rate, fcRegime, fcNet)) {
      e.putString("forecast_history_state", fcLog.serialize());
     }
    }
@@ -2404,6 +2408,34 @@ public class Main extends Activity {
    Saver.resetEvidence();draw();
   });
   apCard.addView(text(Lang.pick("Optional with learning and saving in Adaptive Idle or Autopilot level 3. Reads system stats locally while screen is off at least every 45 min with no extra wakeups. Comparison requires two readings in the same app session.","اختياري مع التعلّم والتوفير في وضع السكون أو الطيار مستوى ٣. يقرأ إحصاءات النظام محليًا والشاشة مقفولة بفاصل ٤٥ دقيقة على الأقل، بدون إيقاظ إضافي. المقارنة تحتاج قراءتين في نفس تشغيل التطبيق."),11,MUTED,false,Gravity.START));
+  long navNow = java.lang.System.currentTimeMillis();
+  long navUntil = Saver.navGuardUntilMs(this);
+  boolean navOn = ScreenOffOptimizer.isNavGuardActive(navUntil, navNow);
+  long navRemMin = ScreenOffOptimizer.navGuardRemainingMin(navUntil, navNow);
+  button(apCard,
+   navOn
+    ? Lang.pick("Navigation guard ON (", "حارس الملاحة مفعّل (") + navRemMin + Lang.pick(" min left) — tap to change", " د متبقية) — اضغط للتعديل")
+    : Lang.pick("Temporary navigation guard: Off", "حارس الملاحة المؤقت: متوقف"),
+   navOn ? BG_DARK : WHITE, navOn ? MINT : CARD_BG, BORDER, () -> {
+    String[] opts = {
+     Lang.pick("Off", "إيقاف"),
+     Lang.pick("30 minutes", "30 دقيقة"),
+     Lang.pick("1 hour", "ساعة واحدة"),
+     Lang.pick("2 hours", "ساعتان"),
+     Lang.pick("4 hours", "4 ساعات")
+    };
+    long[] durs = {0L, 30 * 60_000L, 60 * 60_000L, 120 * 60_000L, 240 * 60_000L};
+    new AlertDialog.Builder(this)
+     .setTitle(Lang.pick("Temporary navigation guard", "حارس الملاحة المؤقت"))
+     .setItems(opts, (d, idx) -> {
+      Saver.setNavigationGuardFor(this, durs[idx]);
+      msg(durs[idx] == 0L
+       ? Lang.pick("Navigation guard turned off", "تم إيقاف حارس الملاحة")
+       : Lang.pick("Idle restrictions paused for ", "تم إيقاف قيود الخمول لمدة ") + opts[idx]);
+      drawAndOptimize();
+     }).show();
+   });
+  apCard.addView(text(Lang.pick("Silent turn-by-turn navigation cannot be detected reliably without extra permissions or polling. Turn this on manually to pause idle restrictions until expiry.","لا يمكن رصد الملاحة الصامتة بدقة بدون أذونات أو فحص إضافي. فعّل هذا الحارس يدويًا لإيقاف قيود الخمول مؤقتًا حتى انتهاء المدة."),11,MUTED,false,Gravity.START));
   int bTgt = p.getInt("budget_target_pct", 20);
   int bHr = p.getInt("budget_charge_hour", 22);
   LinearLayout bCard = card(content, CARD_BG, 14, 12, 10);
@@ -3445,6 +3477,22 @@ public class Main extends Activity {
    fcExpRate, pSum.screenOnRate, pSum.screenOffRate, mlSt, renderCharges
   );
   mlb.append("\n\n").append(ForecastEngine.compactSummary(hf, renderForecastLog));
+  String calReg = snap.screenOn == 0 ? DrainAnomalyEngine.REGIME_SCREEN_OFF
+   : (snap.screenOn == 1 ? DrainAnomalyEngine.REGIME_SCREEN_ON : DrainAnomalyEngine.REGIME_UNKNOWN);
+  String calNet = IntervalEngine.classifyRadioLabel(snap.networkType, snap.cellGen, false);
+  ForecastEngine.CalibratedUncertainty priorCal = renderForecastLog != null
+   ? renderForecastLog.calibrateFor(anNow, calReg, calNet, fcExpRate)
+   : ForecastEngine.calibrateFromStrictlyPrior(anNow, calReg, calNet, fcExpRate, Collections.emptyList());
+  mlb.append("\n• ").append(priorCal.note);
+  if (priorCal.sufficient) {
+   mlb.append(String.format(Locale.US,
+    Lang.pick(" | MAE %.2f | Bias %+.2f | p80 ±%.2f/h", " | MAE %.2f | انحياز %+.2f | p80 ±%.2f/س"),
+    priorCal.mae, priorCal.bias, priorCal.p80AbsError));
+  }
+  mlb.append(String.format(Locale.US,
+   Lang.pick("\n• Sample coverage (24h): %d intervals / %d min (on %d, off %d, mixed %d)",
+             "\n• تغطية العينات (24س): %d فترة / %d د (مفتوحة %d، مغلقة %d، مختلط %d)"),
+   sum24.totalSamples, sum24.totalMin, sum24.screenOnMin, sum24.screenOffMin, sum24.mixedMin));
   mlb.append(Lang.pick("\n\nBest setting by time of day:","\n\nأفضل إعداد حسب فترة اليوم:"));
   for (LocalMl.SlotSummary sl : LocalMl.bestByTimeSlot(rows)) {
    mlb.append("\n• ").append(sl.label).append(": ").append(sl.recommendation);
@@ -3492,6 +3540,11 @@ public class Main extends Activity {
   String fbSummary = FeedbackEngine.buildDashboardSummary(
    rows.size(), mlSt, cm, dashAn, dashActions, dashHistory, dashProt, dashOwned, dashStop, dashShz
   );
+  ForecastEngine.OutcomeCounts fbOut = ForecastEngine.summarizeOutcomes(dashHistory);
+  fbSummary += String.format(Locale.US,
+   Lang.pick("\n• Action outcomes (recent log): applied %d • kept %d • rolled back %d • unknown %d • undo %d (no battery-savings claim without device validation)",
+             "\n• نتائج الإجراءات (السجل الأخير): مطبّق %d • مثبّت %d • متراجع %d • غير معروف %d • تراجع يدوي %d (لا يوجد ادعاء توفير بدون اختبار جهاز)"),
+   fbOut.applied, fbOut.kept, fbOut.rolledBack, fbOut.unknown, fbOut.undo);
   TextView fbTv = text(fbSummary, 11, WHITE, false, Gravity.START);
   fbTv.setPadding(0, dp(5), 0, dp(8));
   fbCard.addView(fbTv);
@@ -3601,16 +3654,24 @@ public class Main extends Activity {
   netCard.addView(text(Lang.pick("Network & weak-signal analyzer","محلل الشبكة وضعف الإشارة"), 14, TEAL, true, Gravity.START));
   StringBuilder nsb = new StringBuilder();
   nsb.append(Lang.pick("Current network: ","الشبكة الآن: ")).append(snap.networkLabel());
+  if (snap.networkType == 2) {
+   String genObs = ("4G".equals(snap.cellGen) || "5G".equals(snap.cellGen) || "3G".equals(snap.cellGen) || "2G".equals(snap.cellGen))
+    ? snap.cellGen : Lang.pick("unobserved (mixed/unknown)", "غير مرصود (مختلط/غير معروف)");
+   nsb.append(Lang.pick("\n• Radio generation: ", "\n• جيل الشبكة الخلوية: ")).append(genObs);
+  }
   if (study.wifiCount > 0 || study.cellCount > 0) {
    nsb.append(Lang.pick("\n• Wi-Fi avg: ","\n• متوسط Wi-Fi: ")).append(study.wifiCount > 0 ? fmt(study.wifiAvg) + Lang.pick(" /hr ("," /س (") + study.wifiCount + ")" : "—")
     .append(Lang.pick("\n• Mobile data avg: ","\n• متوسط البيانات: ")).append(study.cellCount > 0 ? fmt(study.cellAvg) + Lang.pick(" /hr ("," /س (") + study.cellCount + ")" : "—");
   }
   if (bs != null && bs.weakSignalPct >= 0) {
    nsb.append(String.format(Locale.US, Lang.pick("\n• Weak/no signal time: %.1f%%","\n• نسبة الإشارة الضعيفة/المفقودة: %.1f%%"), bs.weakSignalPct));
-   if (bs.weakSignalPct >= 15.0) nsb.append(Lang.pick(" ⚠ Weak signal sharply raises modem drain — consider 4G."," ⚠ ضعف الشبكة يرفع سحب المودم بشدة — فكّر في 4G."));
+   if (bs.weakSignalPct >= 15.0) nsb.append(Lang.pick(" ⚠ Weak signal sharply raises modem drain — if using 5G, consider 4G/LTE."," ⚠ ضعف الشبكة يرفع سحب المودم بشدة — إن كنت على 5G فكّر في 4G/LTE."));
   }
   if (snap.networkType == 2 && snap.cellSignalLevel >= 0 && snap.cellSignalLevel <= 1) {
-   nsb.append(Lang.pick("\n⚠ Signal is currently weak — switching to 4G or Wi-Fi saves power and heat.","\n⚠ الإشارة ضعيفة حاليًا — التبديل إلى 4G أو Wi-Fi يوفر طاقة وحرارة."));
+   String tipGen = "5G".equals(snap.cellGen)
+    ? Lang.pick("\n⚠ 5G signal is currently weak — switching to 4G/LTE or Wi-Fi reduces modem drain.", "\n⚠ إشارة 5G ضعيفة حاليًا — التبديل إلى 4G/LTE أو Wi-Fi يقلل سحب المودم.")
+    : Lang.pick("\n⚠ Cellular signal is currently weak — Wi-Fi or 4G/LTE (if on 5G) reduces modem drain.", "\n⚠ الإشارة الخلوية ضعيفة حاليًا — Wi-Fi أو 4G/LTE (إن كنت على 5G) يقلل سحب المودم.");
+   nsb.append(tipGen);
   }
   TextView nView = text(nsb.toString(), 12, WHITE, false, Gravity.START);
   nView.setPadding(0, dp(5), 0, 0);

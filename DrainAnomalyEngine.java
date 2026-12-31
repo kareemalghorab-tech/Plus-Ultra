@@ -123,10 +123,10 @@ final class DrainAnomalyEngine {
 
  static String classifyRegime(Model.Point p) {
   if (p == null) return REGIME_UNKNOWN;
-  if (p.mixedFlag == 1 || (p.screenOnFrac >= 0.0 && p.screenOnFrac > 0.20 && p.screenOnFrac < 0.80)) {
+  if (p.mixedFlag == 1 || (p.screenOnFrac >= 0.0 && p.screenOnFrac > 0.05 && p.screenOnFrac < 0.80)) {
    return REGIME_MIXED;
   }
-  boolean off = (p.screenOnFrac >= 0.0 && p.screenOnFrac <= 0.20) || (p.screenOnFrac < 0.0 && p.screenOn == 0);
+  boolean off = (p.screenOnFrac >= 0.0 && p.screenOnFrac <= 0.05) || (p.screenOnFrac < 0.0 && p.screenOn == 0);
   if (off) {
    return (p.hour >= 0 && p.hour <= 6) ? REGIME_OVERNIGHT : REGIME_SCREEN_OFF;
   }
@@ -135,10 +135,22 @@ final class DrainAnomalyEngine {
   return REGIME_UNKNOWN;
  }
 
+ /** Maps Android TelephonyManager NETWORK_TYPE_* constants strictly when observed; never guesses 4G/5G. */
+ static String mapDataNetworkGen(int telephonyType) {
+  if (telephonyType == 20) return "5G";      // NETWORK_TYPE_NR
+  if (telephonyType == 13) return "4G";      // NETWORK_TYPE_LTE
+  if (telephonyType == 3 || telephonyType == 8 || telephonyType == 9 || telephonyType == 10
+      || telephonyType == 15 || telephonyType == 17) return "3G";
+  if (telephonyType == 1 || telephonyType == 2 || telephonyType == 4 || telephonyType == 7
+      || telephonyType == 11 || telephonyType == 16) return "2G";
+  return "unknown";
+ }
+
  static String classifyNetwork(Model.Point p) {
   if (p == null) return "unknown";
   if (p.netType == 1) return "wifi";
   if (p.netType == 2) return "cell";
+  if (p.netType == 3) return "mixed";
   if (p.netType == 0) return "offline";
   return "unknown";
  }
