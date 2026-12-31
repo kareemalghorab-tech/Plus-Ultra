@@ -43,12 +43,21 @@ class BatteryStatsParser {
   long fgMs = 0;
   long cpuMs = 0;
   long wakelockMs = 0;
+  long rawWakelockSumMs = 0;
   int wakelockCount = 0;
+  int wakelockEntryCount = 0;
+  boolean wakelockOverlapPossible = false;
   int alarmWakeups = 0;
   int jobCount = 0;
   long sensorMs = 0;
   long gpsMs = 0;
   long mobileRadioMs = 0;
+
+  /** Window-bounded wakelock duration for display/ranking so concurrent locks never exceed window. */
+  long effectiveWakelockMs(long windowMs) {
+   long raw = Math.max(0L, wakelockMs);
+   return (windowMs > 0L && raw > windowMs) ? windowMs : raw;
+  }
 
   // Per-UID independent measurement availability states (Phase 3A.2)
   int energyState = METRIC_MISSING;
@@ -652,6 +661,39 @@ class BatteryStatsParser {
   return bgEvidence ? 0.90 : 0.65;
  }
 
+ static UidResolver.UidInfo resolveOwnerInfo(Report bs, String uid) {
+  if (uid == null || uid.isEmpty()) return UidResolver.resolve("", null);
+  List<String> pkgs = bs == null ? null : bs.uidToPkgs.get(uid);
+  return UidResolver.resolve(uid, pkgs);
+ }
+
+ /** Shared/system-safe owner label for UI, exports, and logs. Never blames a single package for UID 1000/shared UIDs. */
+ static String resolveWakelockOwner(Report bs, String uid) {
+  if (uid == null || uid.isEmpty()) return "unknown";
+  if ("kernel".equals(uid)) return "kernel";
+  return resolveOwnerInfo(bs, uid).displayLabel;
+ }
+
+ static boolean isSharedOrSystemOwner(Report bs, String uid) {
+  if (uid == null || uid.isEmpty() || "kernel".equals(uid)) return true;
+  UidResolver.UidInfo info = resolveOwnerInfo(bs, uid);
+  return info.sharedGroup || info.kind != UidResolver.KIND_APP || !info.restrictable;
+ }
+
+ /** Returns "current", "historical", or "unavailable" for a BatteryStats snapshot. */
+ static String freshnessCode(long snapshotWallMs, long nowWallMs, long maxAgeMs, boolean imported) {
+  if (imported) return "historical";
+  if (snapshotWallMs <= 0L || nowWallMs <= 0L) return "unavailable";
+  return IntervalEngine.isSnapshotStale(snapshotWallMs, nowWallMs, maxAgeMs) ? "historical" : "current";
+ }
+
+ static String freshnessLabel(String code, boolean imported) {
+  if (imported) return Lang.pick("Historical (imported)", "تاريخي (مستورد)");
+  if ("current".equals(code)) return Lang.pick("Current", "حالي");
+  if ("historical".equals(code)) return Lang.pick("Historical (stale)", "تاريخي (قديم)");
+  return Lang.pick("Freshness unavailable", "الحداثة غير متاحة");
+ }
+
  private static Report finalizeReport(Report r, Map<String, AppDrain> appMap, Map<String, Integer> uidAlarmState,
                                       String selfPkg, boolean sawSignal, double weakPctSum) {
   // Enforce Computed drain sanity cap AFTER scanning the whole report (BUG-20).
@@ -661,6 +703,14 @@ class BatteryStatsParser {
    denominator = 0;
    for (AppDrain a : appMap.values()) if (a.energyState == METRIC_VALID_POS && a.mah > 0 && a.mah <= cap) denominator += a.mah;
   }
+
+  Map<String, Integer> lockEntriesByUid = new HashMap<>();
+  for (WakelockEntry w : r.partialLocks) {
+   if (w.owner != null && !w.owner.isEmpty()) {
+    lockEntriesByUid.put(w.owner, lockEntriesByUid.getOrDefault(w.owner, 0) + 1);
+   }
+  }
+  long winCap = r.timeOnBatteryMs > 0 ? (long) r.timeOnBatteryMs : (r.realtimeMs > 0 ? (long) r.realtimeMs : 0L);
 
   boolean isCheckin = "checkin".equals(r.sourceFormat);
   Map<String, AppDrain> dedupByUid = new LinkedHashMap<>();
@@ -735,7 +785,10 @@ class BatteryStatsParser {
    resolved.fgMs = ad.fgMs;
    resolved.cpuMs = ad.cpuMs;
    resolved.wakelockMs = ad.wakelockMs;
+   resolved.rawWakelockSumMs = ad.wakelockMs;
    resolved.wakelockCount = ad.wakelockCount;
+   resolved.wakelockEntryCount = lockEntriesByUid.getOrDefault(ad.uid, 0);
+   resolved.wakelockOverlapPossible = resolved.wakelockEntryCount > 1 || (winCap > 0L && ad.wakelockMs > winCap);
    resolved.alarmWakeups = alarms;
    resolved.jobCount = ad.jobCount;
    resolved.sensorMs = ad.sensorMs;

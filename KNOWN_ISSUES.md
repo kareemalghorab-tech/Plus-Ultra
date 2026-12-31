@@ -3,6 +3,7 @@
 > **Audited revision:** `main` @ `249962d` (Plus Ultra `3.2`, `versionCode 16`, `minSdkVersion 31`, `targetSdkVersion 35`).  
 > **Merged into `develop`:** PR #1 (`c082b16`), PR #2 (`b5136f4`), PR #3 (`f529911`), PR #4 (`98df881`), PR #5 (`ec8be08`), and PR #6 (`dff7385`, Phase 3D–3D.1).  
 > **Active PR branch (`feat/phase3e-feedback` → `develop`):** Phase 3E (`3.3-beta`, `versionCode 17`) adds closed-loop comparable per-UID feedback ([`FeedbackEngine.java`](FeedbackEngine.java)), idempotent SQLite v9 `autopilot_actions` history, safe rollback/manual-override/UID-mismatch handling, and a compact EN/AR AI Performance Dashboard with undo & learning reset (preserving raw data). `MIN_AUTO_ATTRIBUTION` stays `0.60`.  
+> **Stacked PR branch (`feat/3.4-context` → `feat/phase3e-feedback`, PR #8):** Plus Ultra `3.4-beta` (`versionCode 18`) completes 3.4A/3.4B/3.4C: rejects inconsistent/nonfinite `IdleAnalyzer` subsets, adds manual expiry-checked nav guard, fixes UID 1000/shared wakelock blame & overlap bounds, separates observed-only radio gen & idle baselines (`<= 5%` screen-on), adds strictly-prior matched forecast uncertainty calibration, dashboard coverage/outcomes, and privacy-safe `ai_predictions.json` (see [`docs/PHASE_34A.md`](docs/PHASE_34A.md)).  
 > Issue IDs are stable references for [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md) and PRs into `develop`.
 
 ---

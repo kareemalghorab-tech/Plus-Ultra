@@ -219,19 +219,199 @@ final class ForecastEngine {
  }
 
  static final class ErrorEntry {
-  final long ts;
+  final long issuedTs; // 0 when legacy v1 entry lacks issued timestamp
+  final long ts;       // outcome completion timestamp
   final double predicted;
   final double actual;
   final double sigma; // -1 if uncalibrated when issued
   final boolean inBand80;
+  final String regime;
+  final String network;
 
   ErrorEntry(long ts, double predicted, double actual, double sigma, boolean inBand80) {
+   this(0L, ts, predicted, actual, sigma, inBand80, "unknown", "unknown");
+  }
+
+  ErrorEntry(long issuedTs, long ts, double predicted, double actual, double sigma,
+             boolean inBand80, String regime, String network) {
+   this.issuedTs = issuedTs;
    this.ts = ts;
    this.predicted = predicted;
    this.actual = actual;
    this.sigma = sigma;
    this.inBand80 = inBand80;
+   this.regime = (regime == null || regime.isEmpty()) ? "unknown" : regime;
+   this.network = (network == null || network.isEmpty()) ? "unknown" : network;
   }
+ }
+
+ /** Completed out-of-sample forecast error used for strictly-prior matched calibration (3.4C). */
+ static final class ContextErrorRecord {
+  final long issuedTs;
+  final long outcomeTs;
+  final String regime;
+  final String network;
+  final double predictedRate;
+  final double actualRate;
+
+  ContextErrorRecord(long issuedTs, long outcomeTs, String regime, String network,
+                     double predictedRate, double actualRate) {
+   this.issuedTs = issuedTs;
+   this.outcomeTs = outcomeTs;
+   this.regime = (regime == null || regime.isEmpty()) ? "unknown" : regime;
+   this.network = (network == null || network.isEmpty()) ? "unknown" : network;
+   this.predictedRate = predictedRate;
+   this.actualRate = actualRate;
+  }
+ }
+
+ /** Empirical uncertainty calibrated strictly from prior matched out-of-sample errors. */
+ static final class CalibratedUncertainty {
+  final String status;          // "calibrated" or "insufficient"
+  final String stratumUsed;     // "regime/network", "regime", or "none"
+  final int priorMatchedCount;
+  final double mae;             // -1 when insufficient
+  final double bias;            // mean(pred - actual), 0 when insufficient
+  final double p80AbsError;     // empirical 80th percentile |err|, -1 when insufficient
+  final double lowRate;         // -1 when insufficient
+  final double highRate;        // -1 when insufficient
+  final boolean sufficient;
+  final String note;
+
+  CalibratedUncertainty(String status, String stratumUsed, int priorMatchedCount,
+                        double mae, double bias, double p80AbsError,
+                        double lowRate, double highRate, boolean sufficient, String note) {
+   this.status = status;
+   this.stratumUsed = stratumUsed;
+   this.priorMatchedCount = priorMatchedCount;
+   this.mae = mae;
+   this.bias = bias;
+   this.p80AbsError = p80AbsError;
+   this.lowRate = lowRate;
+   this.highRate = highRate;
+   this.sufficient = sufficient;
+   this.note = note == null ? "" : note;
+  }
+ }
+
+ /** Aggregated closed-loop action outcomes (no package names, privacy-safe). */
+ static final class OutcomeCounts {
+  final int total;
+  final int applied;
+  final int kept;
+  final int rolledBack;
+  final int unknown;
+  final int identityMismatch;
+  final int undo;
+
+  OutcomeCounts(int total, int applied, int kept, int rolledBack,
+                int unknown, int identityMismatch, int undo) {
+   this.total = total;
+   this.applied = applied;
+   this.kept = kept;
+   this.rolledBack = rolledBack;
+   this.unknown = unknown;
+   this.identityMismatch = identityMismatch;
+   this.undo = undo;
+  }
+ }
+
+ static OutcomeCounts summarizeOutcomes(List<FeedbackEngine.ActionEvent> events) {
+  int total = 0, applied = 0, kept = 0, rb = 0, unk = 0, mm = 0, undo = 0;
+  if (events != null) {
+   for (FeedbackEngine.ActionEvent ev : events) {
+    if (ev == null) continue;
+    total++;
+    if (FeedbackEngine.ACTION_APPLY.equals(ev.actionType)) applied++;
+    if (FeedbackEngine.ACTION_UNDO.equals(ev.actionType)) undo++;
+    if (FeedbackEngine.OUTCOME_IMPROVED.equals(ev.outcomeStatus) || FeedbackEngine.ACTION_KEEP.equals(ev.actionType)) kept++;
+    else if (FeedbackEngine.OUTCOME_ROLLED_BACK.equals(ev.outcomeStatus)
+             || FeedbackEngine.OUTCOME_NO_GAIN.equals(ev.outcomeStatus)
+             || FeedbackEngine.OUTCOME_REGRESSED.equals(ev.outcomeStatus)) rb++;
+    else if (FeedbackEngine.OUTCOME_IDENTITY_MISMATCH.equals(ev.outcomeStatus)) mm++;
+    else if (FeedbackEngine.OUTCOME_UNKNOWN.equals(ev.outcomeStatus)) unk++;
+   }
+  }
+  return new OutcomeCounts(total, applied, kept, rb, unk, mm, undo);
+ }
+
+ /**
+  * Calibrates empirical forecast uncertainty using ONLY completed out-of-sample records
+  * with {@code outcomeTs < targetIssuedTs} (strict zero future leakage).
+  * Matches exact (regime, network) first, then same regime (never mixing screen-on with screen-off).
+  * Returns {@code status="insufficient"} on cold starts (< MIN_CALIBRATED_COVERAGE matched prior errors).
+  */
+ static CalibratedUncertainty calibrateFromStrictlyPrior(long targetIssuedTs,
+                                                       String targetRegime,
+                                                       String targetNetwork,
+                                                       double expectedRate,
+                                                       List<ContextErrorRecord> records) {
+  String reg = (targetRegime == null || targetRegime.isEmpty()) ? "unknown" : targetRegime;
+  String net = (targetNetwork == null || targetNetwork.isEmpty()) ? "unknown" : targetNetwork;
+  if (targetIssuedTs <= 0L || "unknown".equals(reg) || records == null || records.isEmpty()) {
+   return new CalibratedUncertainty("insufficient", "none", 0, -1, 0, -1, -1, -1, false,
+    Lang.pick("Cold start / insufficient strictly prior matched outcomes.", "بداية باردة / نتائج سابقة مطابقة غير كافية."));
+  }
+  ArrayList<ContextErrorRecord> exact = new ArrayList<>();
+  ArrayList<ContextErrorRecord> sameRegime = new ArrayList<>();
+  for (ContextErrorRecord r : records) {
+   if (r == null) continue;
+   // STRICT ZERO LEAKAGE: outcome must have completed strictly BEFORE target forecast was issued.
+   if (r.outcomeTs <= 0L || r.outcomeTs >= targetIssuedTs) continue;
+   if (r.issuedTs > 0L && r.outcomeTs <= r.issuedTs) continue;
+   if (!Double.isFinite(r.predictedRate) || !Double.isFinite(r.actualRate)
+       || r.predictedRate < 0.0 || r.actualRate < 0.0
+       || r.predictedRate > Model.MAX_RATE || r.actualRate > Model.MAX_RATE) continue;
+   if (!reg.equals(r.regime)) continue;
+   sameRegime.add(r);
+   if (!"unknown".equals(net) && net.equals(r.network)) exact.add(r);
+  }
+
+  List<ContextErrorRecord> chosen;
+  String stratumUsed;
+  if (exact.size() >= MIN_CALIBRATED_COVERAGE) {
+   chosen = exact;
+   stratumUsed = reg + "/" + net;
+  } else if (sameRegime.size() >= MIN_CALIBRATED_COVERAGE) {
+   chosen = sameRegime;
+   stratumUsed = reg;
+  } else {
+   int have = Math.max(exact.size(), sameRegime.size());
+   return new CalibratedUncertainty("insufficient", "none", have, -1, 0, -1, -1, -1, false,
+    String.format(Locale.US,
+     Lang.pick("Insufficient strictly prior %s errors (%d/%d) — uncalibrated.", "أخطاء %s السابقة غير كافية (%d/%d) — غير معايرة."),
+     reg, have, MIN_CALIBRATED_COVERAGE));
+  }
+
+  // Keep most recent MAX_HISTORY strictly prior outcomes ordered by outcomeTs.
+  chosen.sort(Comparator.comparingLong(a -> a.outcomeTs));
+  if (chosen.size() > MAX_HISTORY) {
+   chosen = new ArrayList<>(chosen.subList(chosen.size() - MAX_HISTORY, chosen.size()));
+  }
+  int n = chosen.size();
+  double[] absErrs = new double[n];
+  double absSum = 0.0, biasSum = 0.0;
+  for (int i = 0; i < n; i++) {
+   ContextErrorRecord r = chosen.get(i);
+   double err = r.predictedRate - r.actualRate;
+   double ae = Math.abs(err);
+   absErrs[i] = ae;
+   absSum += ae;
+   biasSum += err;
+  }
+  Arrays.sort(absErrs);
+  int p80Idx = Math.min(n - 1, Math.max(0, (int) Math.ceil(0.80 * n) - 1));
+  double mae = absSum / n;
+  double bias = biasSum / n;
+  double p80 = absErrs[p80Idx];
+  boolean hasRate = Double.isFinite(expectedRate) && expectedRate >= 0.0;
+  double lo = hasRate ? Math.max(0.0, expectedRate - p80) : -1.0;
+  double hi = hasRate ? Math.min(Model.MAX_RATE, expectedRate + p80) : -1.0;
+  String note = String.format(Locale.US,
+   Lang.pick("Empirical p80 estimate from %d strictly prior %s outcomes (not a guaranteed bound).",
+             "تقدير تجريبي p80 من %d نتيجة سابقة مطابقة [%s] (ليس حدًا مضمونًا)."),
+   n, stratumUsed);
+  return new CalibratedUncertainty("calibrated", stratumUsed, n, mae, bias, p80, lo, hi, true, note);
  }
 
  static final class LiveStats {
@@ -268,6 +448,12 @@ final class ForecastEngine {
    */
   boolean recordIfCompatible(PendingForecast pending, long intervalStartTs, long intervalEndTs,
                              IntervalEngine.IntervalResult ir, double actualRate) {
+   return recordIfCompatible(pending, intervalStartTs, intervalEndTs, ir, actualRate, "unknown", "unknown");
+  }
+
+  boolean recordIfCompatible(PendingForecast pending, long intervalStartTs, long intervalEndTs,
+                             IntervalEngine.IntervalResult ir, double actualRate,
+                             String regime, String network) {
    if (pending == null || ir == null || !ir.valid) return false;
    if (pending.createdAtTs <= 0 || pending.createdAtTs != intervalStartTs) return false;
    if (intervalEndTs <= intervalStartTs) return false;
@@ -278,10 +464,19 @@ final class ForecastEngine {
    double err = pending.predictedRate - actualRate;
    boolean hasBand = Double.isFinite(pending.sigmaRate) && pending.sigmaRate >= 0;
    boolean inBand = hasBand && Math.abs(err) <= Z_80 * Math.max(0.25, pending.sigmaRate);
-   entries.add(new ErrorEntry(intervalEndTs, pending.predictedRate, actualRate, hasBand ? pending.sigmaRate : -1.0, inBand));
+   entries.add(new ErrorEntry(pending.createdAtTs, intervalEndTs, pending.predictedRate, actualRate,
+    hasBand ? pending.sigmaRate : -1.0, inBand, sanitizeTag(regime), sanitizeTag(network)));
    if (entries.size() > MAX_HISTORY) entries.remove(0);
    lastScoredTs = intervalEndTs;
    return true;
+  }
+
+  CalibratedUncertainty calibrateFor(long targetIssuedTs, String targetRegime, String targetNetwork, double expectedRate) {
+   ArrayList<ContextErrorRecord> recs = new ArrayList<>(entries.size());
+   for (ErrorEntry e : entries) {
+    recs.add(new ContextErrorRecord(e.issuedTs, e.ts, e.regime, e.network, e.predicted, e.actual));
+   }
+   return calibrateFromStrictlyPrior(targetIssuedTs, targetRegime, targetNetwork, expectedRate, recs);
   }
 
   LiveStats stats() {
@@ -317,6 +512,11 @@ final class ForecastEngine {
       .append(String.format(Locale.US, "%.4f", e.actual)).append(',')
       .append(String.format(Locale.US, "%.4f", e.sigma)).append(',')
       .append(e.inBand80 ? 1 : 0);
+    if (!"unknown".equals(e.regime) || !"unknown".equals(e.network) || e.issuedTs > 0L) {
+     sb.append(',').append(sanitizeTag(e.regime))
+       .append(',').append(sanitizeTag(e.network))
+       .append(',').append(Math.max(0L, e.issuedTs));
+    }
    }
    return sb.toString();
   }
@@ -324,7 +524,7 @@ final class ForecastEngine {
   static ErrorLog deserialize(String raw) {
    ErrorLog log = new ErrorLog();
    if (raw == null || raw.isEmpty()) return log;
-   if (raw.length() > 16384) { log.recoveredFromCorrupt = true; return log; }
+   if (raw.length() > 24576) { log.recoveredFromCorrupt = true; return log; }
    try {
     int vIdx = raw.indexOf("v=");
     int lsIdx = raw.indexOf(";ls=");
@@ -338,17 +538,20 @@ final class ForecastEngine {
      String[] rows = body.split("\\|");
      for (String row : rows) {
       String[] f = row.split(",");
-      if (f.length != 5) { log.recoveredFromCorrupt = true; return new ErrorLog(true); }
+      if (f.length != 5 && f.length != 8) { log.recoveredFromCorrupt = true; return new ErrorLog(true); }
       long ts = Long.parseLong(f[0]);
       double pred = Double.parseDouble(f[1]);
       double act = Double.parseDouble(f[2]);
       double sig = Double.parseDouble(f[3]);
       boolean inB = "1".equals(f[4]);
-      if (ts <= 0 || !Double.isFinite(pred) || !Double.isFinite(act) || !Double.isFinite(sig)
+      String reg = f.length == 8 ? sanitizeTag(f[5]) : "unknown";
+      String net = f.length == 8 ? sanitizeTag(f[6]) : "unknown";
+      long iss = f.length == 8 ? Long.parseLong(f[7]) : 0L;
+      if (ts <= 0 || iss < 0 || !Double.isFinite(pred) || !Double.isFinite(act) || !Double.isFinite(sig)
           || pred < 0 || pred > Model.MAX_RATE || act < 0 || act > Model.MAX_RATE) {
        return new ErrorLog(true);
       }
-      log.entries.add(new ErrorEntry(ts, pred, act, sig, inB));
+      log.entries.add(new ErrorEntry(iss, ts, pred, act, sig, inB, reg, net));
      }
      while (log.entries.size() > MAX_HISTORY) log.entries.remove(0);
     }
@@ -356,6 +559,12 @@ final class ForecastEngine {
    } catch (Exception ignored) {
     return new ErrorLog(true);
    }
+  }
+
+  private static String sanitizeTag(String s) {
+   if (s == null || s.isEmpty()) return "unknown";
+   String cleaned = s.replaceAll("[^a-zA-Z0-9_]", "");
+   return cleaned.isEmpty() ? "unknown" : cleaned;
   }
 
   ErrorLog() {}

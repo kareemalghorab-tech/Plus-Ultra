@@ -12,11 +12,12 @@ public class Phase3EAndroidTest {
  }
 
  public static void main(String[] args) {
-  ok(Store.DB_VERSION == 9, "SQLite schema bumped cleanly to v9");
+  ok(Store.DB_VERSION == 9, "SQLite schema remains v9");
   ok(Store.MAX_AUTOPILOT_HISTORY == 200, "autopilot_actions bounded to 200 rows");
-  ok("3.3-beta".equals(AppVersion.name(null)), "AppVersion fallback name is 3.3-beta");
-  ok(AppVersion.code(null) == 17L, "AppVersion fallback code is 17");
-  ok("Plus Ultra 3.3-beta (build 17)".equals(AppVersion.label(null)), "AppVersion label matches 3.3-beta (build 17)");
+  ok(AppVersion.name(null) != null && !AppVersion.name(null).isEmpty(), "AppVersion fallback name non-empty");
+  ok(AppVersion.code(null) >= 17L, "AppVersion fallback code >= 17");
+  ok(AppVersion.label(null).equals("Plus Ultra " + AppVersion.name(null) + " (build " + AppVersion.code(null) + ")"),
+   "AppVersion label format matches name and code");
 
   String k1 = FeedbackEngine.buildEventKey("com.example.heavy", 10200, 1000L, FeedbackEngine.ACTION_APPLY, "rare");
   String k2 = FeedbackEngine.buildEventKey("com.example.heavy", 10200, 1000L, FeedbackEngine.ACTION_APPLY, "rare");

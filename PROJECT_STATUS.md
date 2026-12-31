@@ -3,8 +3,9 @@
 > **Snapshot date:** 2026-12-29  
 > **Baseline commit (`main`):** `249962d` (`Add Plus Ultra 3.2 Android source, bilingual tests and English documentation`)  
 > **Integrated `develop` commit:** `dff7385` (PR #1–#6 merged: Phase 1–3D.1)  
-> **Active PR branch:** `feat/phase3e-feedback` → `develop` (Phase 3E: closed-loop feedback, idempotent SQLite v9 `autopilot_actions`, bilingual EN/AR AI Performance Dashboard with undo & learning reset, `3.3-beta` build `17`; see [`docs/AI_AUDIT_PHASE3.md`](docs/AI_AUDIT_PHASE3.md))  
-> **Status:** Source preview (`3.3-beta`, `versionCode 17`, package `eg.kareem.pulse.save`, `minSdkVersion 31`, `targetSdkVersion 35`, compatibility validation plan includes API 31–37; target device Samsung SM-S741B).
+> **Active PR branch:** `feat/phase3e-feedback` → `develop` (PR #7, Phase 3E, `3.3-beta` build `17`)  
+> **Stacked PR branch:** `feat/3.4-context` → `feat/phase3e-feedback` (PR #8, Plus Ultra `3.4-beta` build `18`: 3.4A/3.4B/3.4C — sleep subset/nonfinite validation, manual temp nav guard, UID 1000/shared safety, overlap bounds, observed-only radio gen, idle baseline separation, strictly-prior matched calibration, dashboard & privacy-safe `ai_predictions.json`; see [`docs/PHASE_34A.md`](docs/PHASE_34A.md))  
+> **Status:** Source preview (`3.4-beta`, `versionCode 18`, package `eg.kareem.pulse.save`, SQLite v9, `minSdkVersion 31`, `targetSdkVersion 35`, compatibility validation plan includes API 31–37; target device Samsung SM-S741B).
 
 ---
 

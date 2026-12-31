@@ -24,14 +24,52 @@ class ScreenOffOptimizer {
   }
  }
 
+ static final long MAX_NAV_GUARD_MS = 8L * 3_600_000L;
+
+ static long computeNavGuardExpiry(long nowWallMs, long durationMs) {
+  if (nowWallMs <= 0L || durationMs <= 0L) return 0L;
+  long clamped = Math.min(durationMs, MAX_NAV_GUARD_MS);
+  return nowWallMs + clamped;
+ }
+
+ static boolean isNavGuardActive(long untilWallMs, long nowWallMs) {
+  return untilWallMs > 0L && nowWallMs > 0L
+   && nowWallMs < untilWallMs
+   && (untilWallMs - nowWallMs) <= MAX_NAV_GUARD_MS;
+ }
+
+ static long navGuardRemainingMin(long untilWallMs, long nowWallMs) {
+  if (!isNavGuardActive(untilWallMs, nowWallMs)) return 0L;
+  return Math.max(1L, ((untilWallMs - nowWallMs) + 59_999L) / 60_000L);
+ }
+
+ static boolean isIdleGuardActive(boolean activeCall, boolean activeMedia, boolean activeNav, boolean audioUnavailable) {
+  return activeCall || activeMedia || activeNav || audioUnavailable;
+ }
+
+ static String activeGuardReason(boolean activeCall, boolean activeMedia, boolean activeNav, boolean audioUnavailable) {
+  if (activeCall) return Lang.pick("Active call — pausing idle restrictions.","مكالمة نشطة — إيقاف قيود الخمول مؤقتًا.");
+  if (activeNav) return Lang.pick("Active/manual navigation guard — pausing idle restrictions.","حارس الملاحة النشط/اليدوي — إيقاف قيود الخمول مؤقتًا.");
+  if (activeMedia) return Lang.pick("Active media playback — pausing idle restrictions.","تشغيل وسائط نشط — إيقاف قيود الخمول مؤقتًا.");
+  if (audioUnavailable) return Lang.pick("Audio state unavailable — pausing idle restrictions safely.","حالة الصوت غير متاحة — إيقاف قيود الخمول احتياطيًا.");
+  return "";
+ }
+
  static Decision step(boolean screenOn, boolean charging, boolean activeCall,
                       boolean activeMediaOrNav, long offDurationMs, double offRatePctHr,
                       int eligibleBgApps, boolean autoAllowed) {
+  return step(screenOn, charging, activeCall, activeMediaOrNav, false,
+   offDurationMs, offRatePctHr, eligibleBgApps, autoAllowed);
+ }
+
+ static Decision step(boolean screenOn, boolean charging, boolean activeCall,
+                      boolean activeMedia, boolean activeNav, long offDurationMs,
+                      double offRatePctHr, int eligibleBgApps, boolean autoAllowed) {
   if (screenOn || charging) {
    return new Decision(STAGE_RESTORE, false, screenOn ? Lang.pick("Screen on — restoring temporary settings.","الشاشة مفتوحة — استرجاع الإعدادات المؤقتة.") : Lang.pick("Phone charging — restoring.","الهاتف على الشاحن — استرجاع."));
   }
-  if (activeCall || activeMediaOrNav) {
-   return new Decision(STAGE_OBSERVE, false, Lang.pick("Active call or media/nav — not interrupting background.","مكالمة أو وسائط/ملاحة نشطة — عدم مقاطعة الخلفية."));
+  if (activeCall || activeMedia || activeNav) {
+   return new Decision(STAGE_OBSERVE, false, activeGuardReason(activeCall, activeMedia, activeNav, false));
   }
   if (offDurationMs < 10 * 60000L) {
    return new Decision(STAGE_OBSERVE, false, Lang.pick("Screen just turned off — observing only.","بداية إغلاق الشاشة — مرحلة المراقبة فقط."));
@@ -55,13 +93,19 @@ class ScreenOffOptimizer {
  static Decision stepWithBaseline(boolean screenOn, boolean charging, boolean activeCall,
                                   boolean activeMediaOrNav, long offDurationMs,
                                   DrainAnomalyEngine.Result anomaly) {
+  return stepWithBaseline(screenOn, charging, activeCall, activeMediaOrNav, false, offDurationMs, anomaly);
+ }
+
+ static Decision stepWithBaseline(boolean screenOn, boolean charging, boolean activeCall,
+                                  boolean activeMedia, boolean activeNav, long offDurationMs,
+                                  DrainAnomalyEngine.Result anomaly) {
   if (screenOn || charging) {
    return new Decision(STAGE_RESTORE, false, screenOn
     ? Lang.pick("Screen on — idle diagnostics paused.","الشاشة مفتوحة — توقف تشخيص الخمول.")
     : Lang.pick("Phone charging — idle diagnostics paused.","الهاتف على الشاحن — توقف تشخيص الخمول."));
   }
-  if (activeCall || activeMediaOrNav) {
-   return new Decision(STAGE_OBSERVE, false, Lang.pick("Active call or media/nav — observing only.","مكالمة أو وسائط/ملاحة نشطة — مراقبة فقط."));
+  if (activeCall || activeMedia || activeNav) {
+   return new Decision(STAGE_OBSERVE, false, activeGuardReason(activeCall, activeMedia, activeNav, false));
   }
   if (offDurationMs < 10 * 60000L) {
    return new Decision(STAGE_OBSERVE, false, Lang.pick("Screen just turned off — observing only.","بداية إغلاق الشاشة — مراقبة فقط."));
