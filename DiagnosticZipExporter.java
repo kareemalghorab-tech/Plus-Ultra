@@ -199,6 +199,73 @@ class DiagnosticZipExporter {
    oTotal, oApplied, oKept, oRb, oUnk, oMm, oUndo);
  }
 
+ /**
+  * Pure-Java privacy-safe drain_evidence.json builder (3.5A + 3.5E).
+  * Privacy mode emits aggregate counts/rates/statuses ONLY (zero package names, zero UIDs).
+  * Always marks causalClaim=false and observationalOnly=true.
+  */
+ static String buildDrainEvidenceJson(DrainAnomalyEngine.RepeatedDrainFinding f,
+                                      SavingsCalculator.ActionImpactReport imp,
+                                      boolean privacyRedact) {
+  String rStatus = f != null ? f.status : DrainAnomalyEngine.REPEAT_INSUFFICIENT;
+  String rCtx = f != null ? f.contextType : DrainAnomalyEngine.CTX_UNKNOWN;
+  int rAnom = f != null ? f.anomalousCount : 0;
+  int rEval = f != null ? f.evaluatedCount : 0;
+  double rMed = f != null ? f.baselineMedianPctHr : -1.0;
+  double rExc = (f != null && f.evaluatedCount > 0) ? f.latestExcessPctHr : Double.NaN;
+  String rConf = f != null ? f.confidence : "insufficient";
+  boolean rPost = f != null && f.postUpdateRegressionSuspected;
+  boolean rCorrOk = f != null && f.correlationAvailable;
+  String rCorrReason = f != null ? f.correlationReason : "none";
+  int rCandCnt = f != null ? f.correlatedSingleAppCandidates.size() : 0;
+  int rExclUnsafe = f != null ? f.excludedUnsafeCount : 0;
+  StringBuilder sigArr = new StringBuilder("[");
+  if (f != null) {
+   for (int i = 0; i < f.correlatedSignals.size(); i++) {
+    if (i > 0) sigArr.append(',');
+    sigArr.append('"').append(escJson(f.correlatedSignals.get(i))).append('"');
+   }
+  }
+  sigArr.append(']');
+
+  String iOutcome = imp != null ? imp.outcome : SavingsCalculator.IMPACT_INSUFFICIENT;
+  String iConf = imp != null ? imp.confidence : "insufficient";
+  int iBInt = imp != null ? imp.beforeIntervals : 0;
+  int iAInt = imp != null ? imp.afterIntervals : 0;
+  long iBMin = imp != null ? imp.beforeMin : 0L;
+  long iAMin = imp != null ? imp.afterMin : 0L;
+  long iWMin = imp != null ? imp.matchedWeightMin : 0L;
+  int iStrata = imp != null ? imp.matchedStrata : 0;
+  int iDup = imp != null ? imp.rejectedDuplicateCount : 0;
+  int iOv = imp != null ? imp.rejectedOverlapCount : 0;
+  int iBd = imp != null ? imp.rejectedBoundaryCount : 0;
+  int iCf = imp != null ? imp.rejectedConfoundedCount : 0;
+  double iBefore = imp != null ? imp.beforePctHr : -1.0;
+  double iAfter = imp != null ? imp.afterPctHr : -1.0;
+  double iDelta = (imp != null && !SavingsCalculator.IMPACT_INSUFFICIENT.equals(imp.outcome)) ? imp.deltaPctHr : Double.NaN;
+  double iCov = imp != null ? imp.coveragePct : 0.0;
+  double iSelf = imp != null ? imp.selfDrainMah : -1.0;
+
+  return String.format(Locale.US,
+   "{\n  \"observationalOnly\": true,\n  \"causalClaim\": false,\n  \"privacyRedacted\": %s,\n"
+   + "  \"repeatedDrain35A\": {\"status\":\"%s\",\"contextType\":\"%s\",\"anomalousCount\":%d,\"evaluatedCount\":%d,"
+   + "\"baselineMedianPctHr\":%s,\"latestExcessPctHr\":%s,\"confidence\":\"%s\",\"postUpdateRegressionSuspected\":%s,"
+   + "\"correlationAvailable\":%s,\"correlationReason\":\"%s\",\"signals\":%s,\"correlatedCandidateCount\":%d,\"excludedUnsafeCount\":%d},\n"
+   + "  \"matchedImpact35E\": {\"outcome\":\"%s\",\"confidence\":\"%s\",\"unit\":\"pp/h\","
+   + "\"beforeIntervals\":%d,\"afterIntervals\":%d,\"beforeMin\":%d,\"afterMin\":%d,\"matchedWeightMin\":%d,\"matchedStrata\":%d,"
+   + "\"rejectedDuplicate\":%d,\"rejectedOverlap\":%d,\"rejectedBoundary\":%d,\"rejectedConfounded\":%d,"
+   + "\"beforePctHr\":%s,\"afterPctHr\":%s,\"deltaPctHr\":%s,\"coveragePct\":%.1f,\"selfDrainMah\":%s}\n}\n",
+   privacyRedact,
+   escJson(rStatus), escJson(rCtx), rAnom, rEval,
+   value(rMed), Double.isFinite(rExc) ? String.format(Locale.US, "%.3f", rExc) : "null",
+   escJson(rConf), rPost, rCorrOk, escJson(rCorrReason), sigArr.toString(), rCandCnt, rExclUnsafe,
+   escJson(iOutcome), escJson(iConf),
+   iBInt, iAInt, iBMin, iAMin, iWMin, iStrata,
+   iDup, iOv, iBd, iCf,
+   value(iBefore), value(iAfter), Double.isFinite(iDelta) ? String.format(Locale.US, "%.3f", iDelta) : "null",
+   iCov, value(iSelf));
+ }
+
  /** Pure-Java helper: builds optimizer_actions.json with redaction in privacy mode. */
  static String buildOptimizerActionsJson(String diagLog, boolean privacyRedact) {
   return "{\"diagLog\":\"" + (privacyRedact ? "redacted" : escJson(diagLog)) + "\"}\n";
@@ -334,6 +401,17 @@ class DiagnosticZipExporter {
      Main.prefs(c).getBoolean("autopilot_stop", false),
      Saver.isNavigationGuardActive(c, nowWall),
      s24, fcCal, fcLog.stats(), fcOutcomes, privacyRedactApps));
+
+   DrainAnomalyEngine.CorrelatedEvidenceInput evIn35 = new DrainAnomalyEngine.CorrelatedEvidenceInput(
+    null, bsWallMs, nowWall, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+    false, Saver.isNavigationGuardActive(c, nowWall), false, false,
+    AppVersion.label(c), Main.prefs(c).getLong("app_version_changed_at", 0L),
+    AppController.getUserAddedWhitelist(c));
+   DrainAnomalyEngine.RepeatedDrainFinding rep35 = DrainAnomalyEngine.detectRepeatedScreenOffDrain(rows, nowWall, evIn35);
+   double selfMahMeasured = (bs != null && bs.pulseKSelfMah >= 0.0) ? bs.pulseKSelfMah : -1.0;
+   SavingsCalculator.ActionImpactReport imp35 = SavingsCalculator.evaluateMatchedImpact(rows, TipsEngine.appliedAt(c), selfMahMeasured);
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/drain_evidence.json",
+    buildDrainEvidenceJson(rep35, imp35, privacyRedactApps));
 
    if (includeRawDumps && !privacyRedactApps) {
     put(zos, false, "PulseK-Diagnostics/measurements.json", DataCodec.toJson(rows));

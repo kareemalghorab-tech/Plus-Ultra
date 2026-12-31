@@ -729,6 +729,14 @@ public class Main extends Activity {
   BG_EXECUTOR.execute(()->ReportCache.cleanupExpired(cacheDir,java.lang.System.currentTimeMillis()));
   getWindow().getDecorView().setLayoutDirection(Lang.ar?View.LAYOUT_DIRECTION_RTL:View.LAYOUT_DIRECTION_LTR);
   p = prefs(this);
+  long curVerCode = AppVersion.code(this);
+  long prevVerCode = p.getLong("tracked_version_code", -1L);
+  if (prevVerCode <= 0L) {
+   p.edit().putLong("tracked_version_code", curVerCode).apply();
+  } else if (prevVerCode != curVerCode) {
+   p.edit().putLong("tracked_version_code", curVerCode)
+    .putLong("app_version_changed_at", java.lang.System.currentTimeMillis()).apply();
+  }
   installDiagnostics();
   String last=getSharedPreferences("diagnostics",0).getString("failure",null);
   if(last!=null){recovery(last);return;}
@@ -3366,6 +3374,28 @@ public class Main extends Activity {
    svb.append("\n");
   }
   svb.append(savRep.disclaimer);
+  double selfMahUi = (bs != null && bs.pulseKSelfMah >= 0.0) ? bs.pulseKSelfMah : -1.0;
+  SavingsCalculator.ActionImpactReport imp35 = SavingsCalculator.evaluateMatchedImpact(rows, TipsEngine.appliedAt(this), selfMahUi);
+  svb.append(String.format(Locale.US,
+   Lang.pick("\n\nMatched non-overlapping impact (3.5E): %s • %s",
+             "\n\nالأثر المتطابق غير المتداخل (3.5E): %s • %s"),
+   imp35.outcome, imp35.confidenceLabel));
+  if (!SavingsCalculator.IMPACT_INSUFFICIENT.equals(imp35.outcome)) {
+   svb.append(String.format(Locale.US,
+    Lang.pick("\n• Weighted change: %+.2f %s (before %.2f / %dm, after %.2f / %dm)",
+              "\n• التغير الموزون: %+.2f %s (قبل %.2f / %dد، بعد %.2f / %dد)"),
+    -imp35.deltaPctHr, imp35.unit, imp35.beforePctHr, imp35.beforeMin, imp35.afterPctHr, imp35.afterMin));
+   svb.append("\n• ").append(imp35.stratumSummary);
+  } else {
+   svb.append("\n• ").append(imp35.stratumSummary);
+  }
+  svb.append(String.format(Locale.US,
+   Lang.pick("\n• Excluded: dup %d • overlap %d • boundary %d • confounded %d",
+             "\n• المستبعد: مكرر %d • متداخل %d • حدودي %d • مشوّش %d"),
+   imp35.rejectedDuplicateCount, imp35.rejectedOverlapCount, imp35.rejectedBoundaryCount, imp35.rejectedConfoundedCount));
+  svb.append(Lang.pick("\n• Plus Ultra self-drain: ", "\n• استهلاك Plus Ultra نفسه: "))
+     .append(imp35.selfDrainMah >= 0.0 ? String.format(Locale.US, "%.1f mAh", imp35.selfDrainMah) : Lang.pick("unavailable", "غير متاح"));
+  svb.append("\n• ").append(imp35.disclaimer);
   TextView savTv = text(svb.toString(), 12, WHITE, false, Gravity.START);
   savTv.setPadding(0, dp(5), 0, 0);
   savCard.addView(savTv);
@@ -3521,6 +3551,22 @@ public class Main extends Activity {
     anb.append(Lang.pick("\n• Repeated alert suppressed by 6h cooldown.", "\n• تم كتم التكرار لفترة تهدئة 6 ساعات."));
    }
    anb.append("\n• ").append(anRes.uncertaintyNote);
+   DrainAnomalyEngine.CorrelatedEvidenceInput evIn35 = new DrainAnomalyEngine.CorrelatedEvidenceInput(
+    null, lastStatsTime, anNow, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+    false, Saver.isNavigationGuardActive(this, anNow), false, false,
+    AppVersion.label(this), p.getLong("app_version_changed_at", 0L),
+    AppController.getUserAddedWhitelist(this));
+   DrainAnomalyEngine.RepeatedDrainFinding rep35 = DrainAnomalyEngine.detectRepeatedScreenOffDrain(rows, anNow, evIn35);
+   anb.append("\n\n").append(Lang.pick("Repeated idle check (3.5A): ", "فحص الخمول المتكرر (3.5A): "))
+      .append(rep35.message);
+   if (!rep35.versionBoundaryNote.isEmpty()) anb.append("\n• ").append(rep35.versionBoundaryNote);
+   if (rep35.correlationAvailable && !rep35.correlatedSignals.isEmpty()) {
+    anb.append(Lang.pick("\n• Verified signals: ", "\n• إشارات موثّقة: ")).append(String.join(", ", rep35.correlatedSignals));
+    if (rep35.excludedUnsafeCount > 0) {
+     anb.append(Lang.pick(" (excluded unsafe/protected: ", " (تم استبعاد غير آمن/محمي: ")).append(rep35.excludedUnsafeCount).append(")");
+    }
+   }
+   anb.append("\n• ").append(rep35.uncertaintyNote);
    TextView anTv = text(anb.toString(), 11, WHITE, false, Gravity.START);
    anTv.setPadding(0, dp(4), 0, 0);
    anCard.addView(anTv);
