@@ -23,7 +23,7 @@ class SleepSnapshot {
    e.putFloat("deep_sleep", (float) bs.deepSleepPct);
    if (!bs.partialLocks.isEmpty()) {
     BatteryStatsParser.WakelockEntry top = bs.partialLocks.get(0);
-    String owner = bs.uidToPkg.getOrDefault(top.owner, top.owner);
+    String owner = BatteryStatsParser.resolveWakelockOwner(bs, top.owner);
     e.putString("top_wl_name", top.name + " (" + owner + ")");
     e.putLong("top_wl_ms", top.durationMs);
    }
@@ -48,16 +48,21 @@ class SleepSnapshot {
   String status = rate <= 0.5 ? Lang.pick("Excellent ✓","ممتاز ✓") : (rate <= 1.2 ? Lang.pick("Good","جيد") : Lang.pick("High ⚠","مرتفع ⚠"));
   StringBuilder msg = new StringBuilder();
   msg.append(String.format(Locale.US, Lang.pick("Sleep summary (%.1f hr): dropped %d%% = %.2f%%/hr (%s)","ملخص النوم (%.1f س): انخفاض %d%% = %.2f%%/س (%s)"), hrs, drop, rate, status));
-  if (bs != null && bs.deepSleepPct >= 0) {
-   msg.append(String.format(Locale.US, Lang.pick("\nDeep sleep efficiency: %.1f%%","\nكفاءة السكون العميق: %.1f%%"), bs.deepSleepPct));
+  if (bs != null && bs.hasData()) {
+   IdleAnalyzer.IdleReport idr = IdleAnalyzer.analyze(bs, -1);
+   if (idr.deepSleepPct >= 0 || idr.screenOffSleepPct >= 0) {
+    msg.append(Lang.pick("\nSystem --charged snapshot: ","\nلقطة النظام (--charged): ")).append(idr.overallNote);
+   }
   }
   if (bs != null && !bs.partialLocks.isEmpty()) {
    BatteryStatsParser.WakelockEntry top = bs.partialLocks.get(0);
-   String owner = bs.uidToPkg.getOrDefault(top.owner, top.owner);
+   String owner = BatteryStatsParser.resolveWakelockOwner(bs, top.owner);
    String curName = top.name + " (" + owner + ")";
    long deltaMs = curName.equals(prevWlName) ? Math.max(0, top.durationMs - prevWlMs) : top.durationMs;
    if (deltaMs >= 60000L) {
-    msg.append(Lang.pick("\nTop Wakelock: ","\nأعلى Wakelock: ")).append(curName).append(" (").append(Math.round(deltaMs / 60000.0)).append(Lang.pick(" min)"," د)"));
+    long boundedMs = Math.min(deltaMs, Math.max(60000L, elapsedMs));
+    msg.append(Lang.pick("\nTop Wakelock (may overlap): ","\nأعلى Wakelock (قد تتداخل): "))
+       .append(curName).append(" (").append(Math.round(boundedMs / 60000.0)).append(Lang.pick(" min)"," د)"));
    }
   }
   String report = msg.toString();

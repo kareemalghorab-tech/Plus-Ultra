@@ -100,8 +100,13 @@ class DiagLog {
   }
 
   if (bs != null && bs.hasData()) {
-   sb.append("\n--- BatteryStats Summary ---\n");
-   sb.append("DeepSleep: ").append(bs.deepSleepPct >= 0 ? String.format(Locale.US, "%.1f%%", bs.deepSleepPct) : "Unavailable")
+   IdleAnalyzer.IdleReport idr = IdleAnalyzer.analyze(bs, -1);
+   long winMs = bs.timeOnBatteryMs > 0 ? (long) bs.timeOnBatteryMs : (long) bs.realtimeMs;
+   String freshCode = BatteryStatsParser.freshnessCode(Saver.lastStatsWallMs(), System.currentTimeMillis(), EvidenceValidator.MAX_EVIDENCE_AGE_MS, false);
+   sb.append("\n--- BatteryStats Summary (window=batterystats --charged, freshness=").append(freshCode).append(") ---\n");
+   sb.append("OverallDeepSleep: ").append(bs.deepSleepPct >= 0 ? String.format(Locale.US, "%.1f%%", bs.deepSleepPct) : "Unavailable")
+     .append(" | ScreenOffSleep: ").append(idr.screenOffSleepPct >= 0 ? String.format(Locale.US, "%.1f%% (%.0fm, adequate=%s)", idr.screenOffSleepPct, bs.screenOffMs / 60000.0, idr.screenOffAdequate) : "Unavailable")
+     .append(" | IdleWarning: ").append(idr.idleWarning)
      .append(" | CPU Awake: ").append(bs.cpuAwakePct >= 0 ? String.format(Locale.US, "%.1f%%", bs.cpuAwakePct) : "Unavailable")
      .append(" | WeakSignal: ").append(bs.weakSignalPct >= 0 ? String.format(Locale.US, "%.1f%%", bs.weakSignalPct) : "Unavailable")
      .append(" | SelfMah: ").append(bs.pulseKSelfMah >= 0 ? String.format(Locale.US, "%.1f", bs.pulseKSelfMah) : "Unavailable")
@@ -110,14 +115,19 @@ class DiagLog {
    sb.append("Top 10 Apps:\n");
    for (int i = 0; i < Math.min(10, bs.topApps.size()); i++) {
     BatteryStatsParser.AppDrain a = bs.topApps.get(i);
-    sb.append(String.format(Locale.US, "  %d. %s: %s (share=%s, wl=%dm, fg=%dm)\n",
-     i + 1, a.label, a.mah<0?"unknown":String.format(Locale.US,"%.1f mAh",a.mah), a.sharePct<0?"unknown":String.format(Locale.US,"%.1f%%",a.sharePct), Math.round(a.wakelockMs / 60000.0), Math.round(a.fgMs / 60000.0)));
+    long effWlMs = a.effectiveWakelockMs(winMs);
+    String wlNote = a.wakelockOverlapPossible ? " (non-additive)" : "";
+    sb.append(String.format(Locale.US, "  %d. %s: %s (share=%s, wl=%dm%s, fg=%dm)\n",
+     i + 1, a.label, a.mah<0?"unknown":String.format(Locale.US,"%.1f mAh",a.mah), a.sharePct<0?"unknown":String.format(Locale.US,"%.1f%%",a.sharePct), Math.round(effWlMs / 60000.0), wlNote, Math.round(a.fgMs / 60000.0)));
    }
-   sb.append("Top 10 Wakelocks:\n");
+   sb.append("Top 10 Wakelocks (concurrent locks may overlap; bounded to window):\n");
    for (int i = 0; i < Math.min(10, bs.partialLocks.size()); i++) {
     BatteryStatsParser.WakelockEntry w = bs.partialLocks.get(i);
-    sb.append(String.format(Locale.US, "  %d. %s (%s): %dm / %dx\n",
-     i + 1, w.name, bs.uidToPkg.getOrDefault(w.owner, w.owner), Math.round(w.durationMs / 60000.0), w.count));
+    long effDur = (winMs > 0 && w.durationMs > winMs) ? winMs : Math.max(0L, w.durationMs);
+    String ownerLbl = BatteryStatsParser.resolveWakelockOwner(bs, w.owner);
+    String sharedTag = BatteryStatsParser.isSharedOrSystemOwner(bs, w.owner) ? " [shared/system]" : "";
+    sb.append(String.format(Locale.US, "  %d. %s (%s%s): %dm / %dx\n",
+     i + 1, w.name, ownerLbl, sharedTag, Math.round(effDur / 60000.0), w.count));
    }
   }
 

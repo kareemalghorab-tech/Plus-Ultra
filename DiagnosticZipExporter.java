@@ -90,19 +90,63 @@ class DiagnosticZipExporter {
   return appsJson.toString();
  }
 
- /** Pure-Java helper: builds wakelocks.json with redaction in privacy mode. */
+ /** Pure-Java helper: builds wakelocks.json with shared-safe owners, overlap flags, and redaction in privacy mode. */
  static String buildWakelocksJson(WakelockEngine.Report wl, boolean privacyRedact) {
-  StringBuilder wlJson = new StringBuilder("{\"partial\":[\n");
+  return buildWakelocksJson(wl, privacyRedact, "unavailable");
+ }
+
+ static String buildWakelocksJson(WakelockEngine.Report wl, boolean privacyRedact, String freshness) {
+  StringBuilder wlJson = new StringBuilder();
+  boolean overlap = wl != null && wl.partialOverlapPossible;
+  wlJson.append(String.format(Locale.US,
+   "{\"window\":\"batterystats --charged\",\"freshness\":\"%s\",\"overlapPossible\":%s,\"nonAdditiveNote\":\"%s\",\"partial\":[\n",
+   escJson(freshness == null ? "unavailable" : freshness),
+   overlap,
+   escJson(overlap ? "Concurrent wakelocks may overlap; durations are non-additive and bounded to the window." : "")));
   if (wl != null) {
    for (int i = 0; i < wl.topPartial.size(); i++) {
     WakelockEngine.RankedEntry w = wl.topPartial.get(i);
     if (i > 0) wlJson.append(",\n");
-    wlJson.append(String.format(Locale.US, "  {\"name\":\"%s\",\"min\":%.1f,\"count\":%d,\"tag\":\"%s\"}",
-     privacyRedact ? "lock_" + i : escJson(w.name), w.totalMs / 60000.0, w.count, privacyRedact ? "hidden" : escJson(w.tag)));
+    String ownerOut = privacyRedact
+     ? (w.ownerShared ? "shared_group" : (w.ownerSystem ? "system" : "hidden"))
+     : escJson(w.owner);
+    wlJson.append(String.format(Locale.US,
+     "  {\"name\":\"%s\",\"owner\":\"%s\",\"shared\":%s,\"isSystem\":%s,\"min\":%.1f,\"rawMin\":%.1f,\"cappedToWindow\":%s,\"overlapPossible\":%s,\"count\":%d,\"tag\":\"%s\"}",
+     privacyRedact ? "lock_" + i : escJson(w.name),
+     ownerOut, w.ownerShared, w.ownerSystem,
+     w.totalMs / 60000.0, w.rawTotalMs / 60000.0, w.cappedToWindow, w.overlapPossible,
+     w.count, privacyRedact ? "hidden" : escJson(w.tag)));
    }
   }
   wlJson.append("\n]}\n");
   return wlJson.toString();
+ }
+
+ /** Pure-Java helper: builds battery_summary.json explicitly labeled as last_24h_samples with coverage & freshness. */
+ static String buildBatterySummaryJson(int level, double tempC, int voltageMv, int cycleCount,
+                                       IntervalEngine.Summary s24, int mode, String freshness) {
+  return String.format(Locale.US,
+   "{\n  \"window\": \"last_24h_samples\",\n  \"freshness\": \"%s\",\n  \"level\": %d,\n  \"tempC\": %s,\n  \"voltageMv\": %d,\n  \"cycleCount\": %s,\n"
+   + "  \"samples24h\": %d,\n  \"coverageMin\": %d,\n  \"screenOnMin\": %d,\n  \"screenOffMin\": %d,\n  \"mixedMin\": %d,\n  \"confidence\": \"%s\",\n"
+   + "  \"allPctHr\": %.2f,\n  \"screenOnPctHr\": %.2f,\n  \"screenOffPctHr\": %.2f,\n  \"mixedPctHr\": %.2f,\n  \"mode\": %d\n}\n",
+   escJson(freshness == null ? "unavailable" : freshness),
+   level,
+   Double.isFinite(tempC) ? String.format(Locale.US, "%.1f", tempC) : "null",
+   voltageMv,
+   cycleCount > 0 ? String.valueOf(cycleCount) : "\"unavailable\"",
+   s24.totalSamples, s24.totalMin, s24.screenOnMin, s24.screenOffMin, s24.mixedMin, escJson(s24.confidence),
+   s24.allRate, s24.screenOnRate, s24.screenOffRate, s24.mixedRate, mode);
+ }
+
+ /** Pure-Java helper: builds sleep.json clearly separating overall vs screen-off deep sleep and idleWarning. */
+ static String buildSleepJson(IdleAnalyzer.IdleReport idr, String freshness) {
+  if (idr == null) return "null\n";
+  return String.format(Locale.US,
+   "{\"window\":\"batterystats --charged\",\"freshness\":\"%s\",\"deepSleepPct\":%s,\"overallDeepSleepPct\":%s,\"screenOffSleepPct\":%s,\"screenOffMin\":%.1f,\"screenOffAdequate\":%s,\"idleWarning\":%s,\"verdict\":\"%s\",\"summary\":\"%s\"}\n",
+   escJson(freshness == null ? "unavailable" : freshness),
+   value(idr.deepSleepPct), value(idr.deepSleepPct), value(idr.screenOffSleepPct),
+   idr.screenOffMs / 60000.0, idr.screenOffAdequate, idr.idleWarning,
+   escJson(idr.verdict), escJson(idr.summaryAr));
  }
 
  /** Pure-Java helper: builds optimizer_actions.json with redaction in privacy mode. */
@@ -158,10 +202,21 @@ class DiagnosticZipExporter {
   boolean needRawDump = includeRawDumps && !privacyRedactApps && hasPriv;
   boolean hasCached = bs != null && bs.hasData();
   ShizukuBridge.CmdResult fresh = null;
+  long nowWall = System.currentTimeMillis();
+  long bsWallMs = Saver.lastStatsWallMs();
   if (shouldFetchBatteryStats(needRawDump, hasCached, hasPriv)) {
    fresh = ShizukuBridge.exec(c, new String[]{"dumpsys", "batterystats", "--charged"}, true);
-   bs = fresh.ok ? BatteryStatsParser.parse(fresh.output, c.getPackageName()) : bs;
+   if (fresh.ok) {
+    bs = BatteryStatsParser.parse(fresh.output, c.getPackageName());
+    bsWallMs = nowWall;
+   }
   }
+  String bsFreshness = BatteryStatsParser.freshnessCode(bsWallMs, nowWall, EvidenceValidator.MAX_EVIDENCE_AGE_MS, false);
+  long latestSampleTs = 0L;
+  if (rows != null) {
+   for (Model.Point pt : rows) if (pt != null && pt.timestamp > latestSampleTs) latestSampleTs = pt.timestamp;
+  }
+  String sampleFreshness = BatteryStatsParser.freshnessCode(latestSampleTs, nowWall, 2L * 3600_000L, false);
 
   CountingOutputStream counter = new CountingOutputStream(new BufferedOutputStream(out, STREAM_BUFFER_BYTES));
   try (ZipOutputStream zos = new ZipOutputStream(counter)) {
@@ -180,34 +235,33 @@ class DiagnosticZipExporter {
     + "  \"shizukuApi\": " + ShizukuBridge.serverVersion() + ",\n"
     + "  \"shizukuUid\": " + ShizukuBridge.serverUid() + "\n}\n");
 
-   IntervalEngine.Summary s24 = IntervalEngine.summarize(rows, System.currentTimeMillis() - 86400000L);
+   IntervalEngine.Summary s24 = IntervalEngine.summarize(rows, nowWall - 86400000L);
    put(zos, privacyRedactApps, "PulseK-Diagnostics/battery_summary.json",
-    String.format(Locale.US,
-     "{\n  \"level\": %d,\n  \"tempC\": %s,\n  \"voltageMv\": %d,\n  \"cycleCount\": %s,\n"
-     + "  \"samples24h\": %d,\n  \"allPctHr\": %.2f,\n  \"screenOnPctHr\": %.2f,\n  \"screenOffPctHr\": %.2f,\n  \"mixedPctHr\": %.2f,\n  \"mode\": %d\n}\n",
+    buildBatterySummaryJson(
      snap != null ? snap.level : -1,
-     (snap != null && Double.isFinite(snap.tempC)) ? String.format(Locale.US, "%.1f", snap.tempC) : "null",
+     snap != null ? snap.tempC : Double.NaN,
      snap != null ? snap.voltageMv : -1,
-     (snap != null && snap.cycleCount > 0) ? String.valueOf(snap.cycleCount) : "\"unavailable\"",
-     s24.totalSamples, s24.allRate, s24.screenOnRate, s24.screenOffRate, s24.mixedRate,
-     Saver.activeMode(c)));
+     snap != null ? snap.cycleCount : -1,
+     s24, Saver.activeMode(c), sampleFreshness));
 
    put(zos, privacyRedactApps, "PulseK-Diagnostics/app_consumption.json", buildAppsJson(bs, privacyRedactApps));
 
    WakelockEngine.Report wl = WakelockEngine.analyze(bs);
-   put(zos, privacyRedactApps, "PulseK-Diagnostics/wakelocks.json", buildWakelocksJson(wl, privacyRedactApps));
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/wakelocks.json", buildWakelocksJson(wl, privacyRedactApps, bsFreshness));
 
-   put(zos, privacyRedactApps, "PulseK-Diagnostics/alarms.json", "{\"totalWakeupAlarms\":" + wl.totalWakeups + "}\n");
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/alarms.json", "{\"totalWakeupAlarms\":" + wl.totalWakeups + ",\"window\":\"batterystats --charged\",\"freshness\":\"" + escJson(bsFreshness) + "\"}\n");
    put(zos, privacyRedactApps, "PulseK-Diagnostics/network.json",
     buildNetworkJson(snap != null ? snap.networkLabel() : "unknown", s24.wifiMin, s24.cellMin, privacyRedactApps));
 
    IdleAnalyzer.IdleReport idr = IdleAnalyzer.analyze(bs, wl.totalWakeups);
+   long ageMin = (bsWallMs > 0L && nowWall >= bsWallMs) ? ((nowWall - bsWallMs) / 60000L) : -1L;
    put(zos, privacyRedactApps, "PulseK-Diagnostics/system_window.json", bs == null ? "null\n" : String.format(Locale.US,
-    "{\"window\":\"batterystats --charged\",\"durationMs\":%.0f,\"screenOffMs\":%.0f,\"offSleepPct\":%s,\"offPctHr\":%s,\"computedMah\":%s,\"wifiMah\":%s,\"mobileRadioMah\":%s}\n",
-    bs.realtimeMs, bs.screenOffMs, value(idr.screenOffSleepPct), value(bs.screenOffDrainPerHr), value(bs.totalEstMah), value(bs.wifiMah), value(bs.cellStandbyMah)));
-   put(zos, privacyRedactApps, "PulseK-Diagnostics/sleep.json",
-    String.format(Locale.US, "{\"deepSleepPct\":%.1f,\"verdict\":\"%s\",\"summary\":\"%s\"}\n",
-     idr.deepSleepPct, escJson(idr.verdict), escJson(idr.summaryAr)));
+    "{\"window\":\"batterystats --charged\",\"freshness\":\"%s\",\"snapshotAgeMin\":%d,\"epochVerified\":%s,\"durationMs\":%.0f,\"screenOffMs\":%.0f,\"overallDeepSleepPct\":%s,\"offSleepPct\":%s,\"screenOffAdequate\":%s,\"idleWarning\":%s,\"offPctHr\":%s,\"computedMah\":%s,\"wifiMah\":%s,\"mobileRadioMah\":%s}\n",
+    escJson(bsFreshness), ageMin, EvidenceValidator.hasVerifiedEpoch(bs),
+    bs.realtimeMs, bs.screenOffMs, value(idr.deepSleepPct), value(idr.screenOffSleepPct),
+    idr.screenOffAdequate, idr.idleWarning, value(bs.screenOffDrainPerHr),
+    value(bs.totalEstMah), value(bs.wifiMah), value(bs.cellStandbyMah)));
+   put(zos, privacyRedactApps, "PulseK-Diagnostics/sleep.json", buildSleepJson(idr, bsFreshness));
 
    put(zos, privacyRedactApps, "PulseK-Diagnostics/temperature.json",
     "{\"tempC\":" + (snap != null && Double.isFinite(snap.tempC) ? snap.tempC : "null")

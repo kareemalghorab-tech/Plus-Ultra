@@ -188,8 +188,18 @@ class ChatGptBridge {
  static String buildPromptReport(String appVersionLabel, String periodLabel,
                                  IntervalEngine.Summary sum, int currentMode,
                                  BatteryStatsParser.Report bs, boolean includeAppNames) {
+  return buildPromptReport(appVersionLabel, periodLabel, sum, currentMode, bs, includeAppNames, "unavailable");
+ }
+
+ static String buildPromptReport(String appVersionLabel, String periodLabel,
+                                 IntervalEngine.Summary sum, int currentMode,
+                                 BatteryStatsParser.Report bs, boolean includeAppNames,
+                                 String statsFreshness) {
   StringBuilder sb = new StringBuilder();
-  sb.append(appVersionLabel).append(" • ").append(periodLabel).append(" • ").append(sum.totalSamples).append(Lang.pick(" intervals\n"," فترة\n"));
+  sb.append(appVersionLabel).append(" • ")
+    .append(Lang.pick("Sample window: ", "نافذة العينات: ")).append(periodLabel)
+    .append(" • ").append(sum.totalSamples).append(Lang.pick(" intervals (", " فترة ("))
+    .append(sum.totalMin).append(Lang.pick(" min coverage)\n", " د تغطية)\n"));
   sb.append(Lang.pick("Measurement confidence: ","ثقة القياس: ")).append(IntervalEngine.confidenceLabelAr(sum.confidence));
   if (sum.stepUncertaintyPctHr > 0) sb.append(String.format(Locale.US, Lang.pick(" (1-point impact on avg %.2f/hr, not a confidence interval)"," (أثر نقطة واحدة على المتوسط %.2f/س، وليس هامش ثقة)"), sum.stepUncertaintyPctHr));
   sb.append(Lang.pick("\nAverage drain in percentage points/hr by sample state\n","\nمتوسط السحب بنقطة مئوية/ساعة حسب حالة العينة\n"));
@@ -200,17 +210,20 @@ class ChatGptBridge {
   if (sum.wifiRate >= 0) sb.append(String.format(Locale.US, Lang.pick("Wi-Fi • %.2f (%d min)\n","Wi-Fi • %.2f (%d دقيقة)\n"), sum.wifiRate, sum.wifiMin));
   if (sum.cellRate >= 0) sb.append(String.format(Locale.US, Lang.pick("Mobile data • %.2f (%d min)\n","بيانات محمول • %.2f (%d دقيقة)\n"), sum.cellRate, sum.cellMin));
   if (bs != null && bs.hasData()) {
-   sb.append(Lang.pick("\nCumulative system report covers a separate window from the samples above.\n","\nتقرير النظام التراكمي له فترة مستقلة عن العينات أعلاه.\n"));
+   String freshLbl = BatteryStatsParser.freshnessLabel(statsFreshness, false);
+   sb.append(Lang.pick("\n[Separate window] batterystats --charged (", "\n[نافذة مستقلة] batterystats --charged ("))
+     .append(freshLbl).append(Lang.pick(") — do not merge with the sample window above.\n", ") — لا تدمجها مع نافذة العينات أعلاه.\n"));
    if(bs.timeOnBatteryMs>0)sb.append(String.format(Locale.US,Lang.pick("Discharge duration %.1f hr\n","مدة التفريغ %.1f ساعة\n"),bs.timeOnBatteryMs/3600000.0));
-   double off=IdleAnalyzer.analyze(bs,-1).screenOffSleepPct;
-   if(off>=0)sb.append(String.format(Locale.US,Lang.pick("Screen-off sleep %.1f%%\n","السكون والشاشة مغلقة %.1f%%\n"),off));
-   if(bs.screenOffDrainPerHr>=0)sb.append(String.format(Locale.US,Lang.pick("Screen-off drain in system report %.2f pp/h\n","سحب الشاشة المغلقة في تقرير النظام %.2f نقطة/س\n"),bs.screenOffDrainPerHr));
-   if (bs.deepSleepPct >= 0) sb.append(String.format(Locale.US, "Deep Sleep • %.1f%%\n", bs.deepSleepPct));
+   IdleAnalyzer.IdleReport idr = IdleAnalyzer.analyze(bs, -1);
+   sb.append(idr.overallNote).append('\n');
+   sb.append(Lang.pick("Idle warning: ", "تحذير الخمول: "))
+     .append(idr.idleWarning ? Lang.pick("yes (adequate screen-off evidence)", "نعم (أدلة شاشة مغلقة كافية)") : Lang.pick("no", "لا")).append('\n');
+   if(bs.screenOffDrainPerHr>=0)sb.append(String.format(Locale.US,Lang.pick("Screen-off drain in --charged window %.2f pp/h\n","سحب الشاشة المغلقة في نافذة --charged %.2f نقطة/س\n"),bs.screenOffDrainPerHr));
    if (includeAppNames && !bs.topApps.isEmpty()) {
-    sb.append(Lang.pick("Top drainers (cumulative mAh — shared groups are not attributed to a single package):\n","أعلى الاستهلاك (mAh تراكمي — المجموعات المشتركة لا تُنسب لحزمة واحدة):\n"));
+    sb.append(Lang.pick("Top drainers (cumulative mAh — shared/UID 1000 groups are not attributed to a single package; concurrent wakelocks are non-additive):\n","أعلى الاستهلاك (mAh تراكمي — المجموعات المشتركة/UID 1000 لا تُنسب لحزمة واحدة؛ الأقفال المتزامنة غير قابلة للجمع):\n"));
     for (int i = 0; i < Math.min(10, bs.topApps.size()); i++) {
      BatteryStatsParser.AppDrain a = bs.topApps.get(i);
-     if (a.mah > 0) sb.append(String.format(Locale.US, "- %s: %.1f mAh%s\n", a.label, a.mah, a.sharedUid ? Lang.pick(" [shared]"," [مشترك]") : ""));
+     if (a.mah > 0) sb.append(String.format(Locale.US, "- %s: %.1f mAh%s\n", a.label, a.mah, (a.sharedUid || a.isSystemUid) ? Lang.pick(" [shared/system]"," [مشترك/نظام]") : ""));
     }
    }
   }

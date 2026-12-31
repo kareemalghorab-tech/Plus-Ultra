@@ -56,6 +56,8 @@ class Saver {
 
  private static final EvidenceValidator.Tracker EVIDENCE = new EvidenceValidator.Tracker();
  private static volatile long statsTime;
+ private static volatile long statsWallTime;
+ private static volatile boolean navigationActive;
  private static volatile int lastChargingFlag = -1;
  private static final java.util.concurrent.atomic.AtomicBoolean scanning=new java.util.concurrent.atomic.AtomicBoolean();
  static boolean scanEnabled(Context c){
@@ -90,19 +92,31 @@ class Saver {
    if(cmd.ok&&scanEnabled(c))setCachedStats(BatteryStatsParser.parse(cmd.output,c.getPackageName()));
   }catch(RuntimeException ignored){}finally{scanning.set(false);}
  }
- static synchronized void resetEvidence(){EVIDENCE.resetAll();statsTime=0;}
+ static synchronized void resetEvidence(){EVIDENCE.resetAll();statsTime=0;statsWallTime=0;}
  static synchronized void invalidateDecisionEvidence(String reasonCode){EVIDENCE.invalidateDecisionEvidence(reasonCode);}
  static String evidenceStatusLabel(){return EVIDENCE.statusText();}
  static String lastEvidenceRejectionCode(){return EVIDENCE.lastRejectionCode();}
+ static long lastStatsWallMs(){return statsWallTime;}
+ static String statsFreshnessCode(long nowWallMs){
+  return BatteryStatsParser.freshnessCode(statsWallTime, nowWallMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS, false);
+ }
+ static void setNavigationActive(boolean active){navigationActive=active;}
+ static boolean isNavigationActive(){return navigationActive;}
 
  static synchronized void setCachedStats(BatteryStatsParser.Report r) {
   long nowElapsed=android.os.SystemClock.elapsedRealtime();
   long nowWall=System.currentTimeMillis();
   EvidenceValidator.Result res=EVIDENCE.recordSnapshot(r, nowElapsed, nowWall);
-  if(r!=null&&r.hasData()&&!r.truncated&&r.timeOnBatteryMs>0)statsTime=nowElapsed;
+  if(r!=null&&r.hasData()&&!r.truncated&&r.timeOnBatteryMs>0){
+   statsTime=nowElapsed;
+   statsWallTime=nowWall;
+  }
   if(!res.eligible&&!"baseline_seeded".equals(res.reasonCode)&&!"window_too_short".equals(res.reasonCode)){
    // Leave display cache intact while explicitly rejecting decision-grade evidence.
-   statsTime = r != null && r.hasData() && !r.truncated ? nowElapsed : statsTime;
+   if(r!=null&&r.hasData()&&!r.truncated){
+    statsTime=nowElapsed;
+    statsWallTime=nowWall;
+   }
   }
  }
  private static synchronized BatteryStatsParser.Report actionDelta(long applied){
@@ -429,16 +443,33 @@ class Saver {
    if(b.screenOn!=0||plugged||ending) startOff=-1;
    else if(startOff<0||startOff>clock) startOff=clock;
    if(startOff!=prevOff) p.edit().putLong("off_since",startOff).apply();
-   boolean inUse=false;
-   ScreenOffOptimizer.Decision idlePlan=null;
-   if(profile.id==PowerMode.ADAPTIVE_IDLE||profile.id==PowerMode.AI_AUTOPILOT||profile.id==PowerMode.ULTRA_120HZ){
-    android.media.AudioManager audio=(android.media.AudioManager)c.getSystemService(Context.AUDIO_SERVICE);
-    inUse=audio==null||audio.getMode()!=0||audio.isMusicActive();
-    int candidates=EVIDENCE.countAutoEligibleIdleCandidates(clock, nowMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS);
-    IntervalEngine.Summary window=rows==null?null:IntervalEngine.summarize(rows,System.currentTimeMillis()-86400000L);
-    double offRate=window==null||window.screenOffMin<90?-1:window.screenOffRate;
-    idlePlan=ScreenOffOptimizer.step(b.screenOn!=0,plugged,audio==null||audio.getMode()!=0,
-     audio==null||audio.isMusicActive(),startOff<0?0:clock-startOff,offRate,candidates,true);
+   boolean activeCall = false;
+   boolean activeMedia = false;
+   boolean activeNav = isNavigationActive();
+   boolean audioUnavailable = false;
+   boolean checkGuard = !ending && !plugged
+    && profile.id != PowerMode.PERFORMANCE && profile.id != PowerMode.GAMING;
+   if (checkGuard) {
+    try {
+     android.media.AudioManager audio = (android.media.AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+     if (audio == null) {
+      audioUnavailable = true;
+     } else {
+      activeCall = audio.getMode() != android.media.AudioManager.MODE_NORMAL;
+      activeMedia = audio.isMusicActive();
+     }
+    } catch (RuntimeException ignored) {
+     audioUnavailable = true;
+    }
+   }
+   boolean inUse = checkGuard && ScreenOffOptimizer.isIdleGuardActive(activeCall, activeMedia, activeNav, audioUnavailable);
+   ScreenOffOptimizer.Decision idlePlan = null;
+   if (profile.id == PowerMode.ADAPTIVE_IDLE || profile.id == PowerMode.AI_AUTOPILOT || profile.id == PowerMode.ULTRA_120HZ) {
+    int candidates = EVIDENCE.countAutoEligibleIdleCandidates(clock, nowMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS);
+    IntervalEngine.Summary window = rows == null ? null : IntervalEngine.summarize(rows, System.currentTimeMillis() - 86400000L);
+    double offRate = window == null || window.screenOffMin < 90 ? -1 : window.screenOffRate;
+    idlePlan = ScreenOffOptimizer.step(b.screenOn != 0, plugged, activeCall,
+     activeMedia || audioUnavailable, activeNav, startOff < 0 ? 0 : clock - startOff, offRate, candidates, true);
    }
    int prior = p.getInt("tier", 0);
    int tier;
@@ -450,7 +481,8 @@ class Saver {
     tier = 0;
     reason = Lang.pick("Charging — settings restored","متصل بالشاحن — الإعدادات مسترجعة");
    } else if (inUse) {
-    tier=0;reason=Lang.pick("Active call/media or audio state unavailable — pausing temporary saving","مكالمة أو وسائط نشطة أو حالة الصوت غير متاحة — إيقاف التوفير المؤقت");
+    tier = 0;
+    reason = ScreenOffOptimizer.activeGuardReason(activeCall, activeMedia, activeNav, audioUnavailable);
    } else if (profile.id == PowerMode.PERFORMANCE) {
     tier = 0;
     reason = Lang.pick("Performance mode (120Hz & max smoothness)","وضع الأداء (120Hz وسلاسة قصوى)");

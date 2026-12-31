@@ -327,6 +327,7 @@ public class Main extends Activity {
  private static volatile BatteryStatsParser.Report lastStats;
  private static volatile String lastStatsSource = "";
  private static volatile long lastStatsTime = 0L;
+ private static volatile boolean lastStatsImported = false;
  private static volatile String lastRawBsHeader = "";
  private static volatile Review lastReview;
  private static volatile Map<String, Long> lastFgTotals = Collections.emptyMap();
@@ -1159,6 +1160,7 @@ public class Main extends Activity {
       lastRawBsHeader = firstLines(raw, 12);
       lastStatsSource = Lang.pick("Imported file","ملف مستورد");
       lastStatsTime = java.lang.System.currentTimeMillis();
+      lastStatsImported = true;
       final int appsCnt = rep.topApps.size(), locksCnt = rep.partialLocks.size();
       runOnUiIfAlive(() -> {
        activeTab = 3; detail = true;
@@ -1999,8 +2001,9 @@ public class Main extends Activity {
   for(int days:new int[]{1,7,14,30}){
    button(panel,Lang.pick("Review & share • ","مراجعة ومشاركة • ")+days+Lang.pick(" days"," يوم"),WHITE,CARD_BG,BORDER,()->{
     IntervalEngine.Summary sum=IntervalEngine.summarize(rows,System.currentTimeMillis()-days*86400000L);
-    String report=ChatGptBridge.buildPromptReport(AppVersion.label(this),Lang.pick("Last ","آخر ")+days+Lang.pick(" days"," يوم"),sum,Saver.activeMode(this),lastStats,names);
-    if(lastStats!=null)report+=Lang.pick("\nNote • system data is from an independent scan on ","\nملاحظة • بيانات النظام من فحص مستقل بتاريخ ")+new Date(lastStatsTime)+Lang.pick(" and may cover a different period."," وقد تغطي فترة مختلفة.");
+    String bsFresh=BatteryStatsParser.freshnessCode(lastStatsTime,System.currentTimeMillis(),EvidenceValidator.MAX_EVIDENCE_AGE_MS,lastStatsImported);
+    String report=ChatGptBridge.buildPromptReport(AppVersion.label(this),Lang.pick("Last ","آخر ")+days+Lang.pick(" days"," يوم"),sum,Saver.activeMode(this),lastStats,names,bsFresh);
+    if(lastStats!=null)report+=Lang.pick("\nNote • system data (--charged, ","\nملاحظة • بيانات النظام (--charged، ")+BatteryStatsParser.freshnessLabel(bsFresh,lastStatsImported)+Lang.pick(") is from an independent scan on ",") من فحص مستقل بتاريخ ")+new Date(lastStatsTime)+Lang.pick(" and may cover a different period."," وقد تغطي فترة مختلفة.");
     present(report);
    });
   }
@@ -2241,6 +2244,7 @@ public class Main extends Activity {
     lastRawBsHeader = firstLines(res.output, 12);
     lastStatsSource = "shizuku".equals(res.source) ? Lang.pick("Direct Shizuku","Shizuku مباشر") : Lang.pick("DUMP permission","صلاحية DUMP");
     lastStatsTime = java.lang.System.currentTimeMillis();
+    lastStatsImported = false;
     msg(Lang.pick("Analyzed (","تم التحليل (") + lastStatsSource + "): " + rep.topApps.size() + Lang.pick(" apps • "," تطبيق • ") + rep.partialLocks.size() + " wakelock");
     if (switchToAnalytics) {
      activeTab = 3;detail=true;
@@ -3035,16 +3039,28 @@ public class Main extends Activity {
    button(bsCard, Lang.pick("Import batterystats.txt","استيراد ملف batterystats.txt"), WHITE, CARD_BG, BORDER, this::requestBatteryStatsImport);
   } else {
    StringBuilder bsb = new StringBuilder();
-   bsb.append(Lang.pick("Source: ","المصدر: ")).append(lastStatsSource);
-   String evNote = !EvidenceValidator.hasVerifiedEpoch(bs)
-    ? EvidenceValidator.reasonText("missing_epoch")
-    : Saver.evidenceStatusLabel();
+   long nowBsUi = java.lang.System.currentTimeMillis();
+   String bsFresh = BatteryStatsParser.freshnessCode(lastStatsTime, nowBsUi, EvidenceValidator.MAX_EVIDENCE_AGE_MS, lastStatsImported);
+   bsb.append(Lang.pick("Window: batterystats --charged (separate from 24h samples)", "النافذة: batterystats --charged (مستقلة عن عينات 24س)"));
+   bsb.append(Lang.pick("\n• Freshness: ", "\n• الحداثة: ")).append(BatteryStatsParser.freshnessLabel(bsFresh, lastStatsImported));
+   bsb.append(Lang.pick(" | Source: "," | المصدر: ")).append(lastStatsSource);
+   String evNote = lastStatsImported
+    ? Lang.pick("Display only (imported historical report)", "للعرض فقط (تقرير تاريخي مستورد)")
+    : (!EvidenceValidator.hasVerifiedEpoch(bs)
+       ? EvidenceValidator.reasonText("missing_epoch")
+       : Saver.evidenceStatusLabel());
    if (evNote != null && !evNote.isEmpty()) {
     bsb.append(Lang.pick("\n• Evidence: ","\n• الأدلة: ")).append(evNote);
    }
-   if (bs.deepSleepPct >= 0) bsb.append(String.format(Locale.US, Lang.pick("\n• Deep sleep efficiency: %.1f%%","\n• كفاءة السكون العميق: %.1f%%"), bs.deepSleepPct));
-   double offSleep=IdleAnalyzer.analyze(bs,-1).screenOffSleepPct;
-   if(offSleep>=0) bsb.append(String.format(Locale.US,Lang.pick("\n• Screen-off sleep %.1f%% of %.0f min","\n• السكون أثناء إغلاق الشاشة %.1f%% من %.0f دقيقة"),offSleep,bs.screenOffMs/60000.0));
+   IdleAnalyzer.IdleReport idrUi = IdleAnalyzer.analyze(bs, -1);
+   bsb.append("\n• ").append(idrUi.overallNote);
+   if (idrUi.idleWarning) {
+    bsb.append(Lang.pick("\n• Idle status: warning (adequate screen-off evidence)", "\n• حالة الخمول: تحذير (أدلة شاشة مغلقة كافية)"));
+   } else if (idrUi.screenOffAdequate) {
+    bsb.append(Lang.pick("\n• Idle status: no idle warning", "\n• حالة الخمول: لا يوجد تحذير خمول"));
+   } else {
+    bsb.append(Lang.pick("\n• Idle status: no warning (screen-off window < 15 min or unavailable)", "\n• حالة الخمول: لا تحذير (نافذة إغلاق الشاشة < 15 د أو غير متاحة)"));
+   }
    if(bs.totalEstMah>0) bsb.append(String.format(Locale.US,Lang.pick("\n• System est. total energy %.1f mAh","\n• تقدير النظام لإجمالي الطاقة %.1f mAh"),bs.totalEstMah));
    if (bs.screenOffDrainPerHr >= 0) bsb.append(String.format(Locale.US, Lang.pick("\n• Screen-off drain in system window: %.2f%%/hr","\n• سحب إغلاق الشاشة في فترة النظام: %.2f%%/س"), bs.screenOffDrainPerHr));
    if (bs.weakSignalPct >= 0) bsb.append(String.format(Locale.US, Lang.pick("\n• Weak signal time: %.1f%%","\n• وقت الشبكة الضعيفة: %.1f%%"), bs.weakSignalPct));
@@ -3173,14 +3189,17 @@ public class Main extends Activity {
    }
 
    if (!bs.partialLocks.isEmpty() || !bs.kernelLocks.isEmpty()) {
+    long wlWinMs = bs.timeOnBatteryMs > 0 ? (long) bs.timeOnBatteryMs : (long) bs.realtimeMs;
     StringBuilder wlTxt = new StringBuilder();
     if (!bs.partialLocks.isEmpty()) {
-     wlTxt.append(Lang.pick("Top Partial Wakelocks:","أعلى Partial Wakelocks:"));
+     wlTxt.append(Lang.pick("Top Partial Wakelocks (concurrent locks may overlap; bounded to window):","أعلى Partial Wakelocks (قد تتداخل الأقفال المتزامنة؛ مُقيّدة بالنافذة):"));
      for (int i = 0; i < Math.min(10, bs.partialLocks.size()); i++) {
       BatteryStatsParser.WakelockEntry w = bs.partialLocks.get(i);
-      String owner = bs.uidToPkg.getOrDefault(w.owner, w.owner);
-      wlTxt.append("\n• ").append(w.name).append(" (").append(owner).append(") — ")
-       .append(fmtDuration(w.durationMs / 60000.0)).append(" / ").append(w.count).append("×");
+      String owner = BatteryStatsParser.resolveWakelockOwner(bs, w.owner);
+      String sharedMark = BatteryStatsParser.isSharedOrSystemOwner(bs, w.owner) ? Lang.pick(" [shared/system]"," [مشترك/نظام]") : "";
+      long effDur = (wlWinMs > 0L && w.durationMs > wlWinMs) ? wlWinMs : Math.max(0L, w.durationMs);
+      wlTxt.append("\n• ").append(w.name).append(" (").append(owner).append(sharedMark).append(") — ")
+       .append(fmtDuration(effDur / 60000.0)).append(" / ").append(w.count).append("×");
      }
     }
     if (!bs.kernelLocks.isEmpty()) {
@@ -3188,8 +3207,9 @@ public class Main extends Activity {
      wlTxt.append(Lang.pick("Top Kernel Wakelocks:","أعلى Kernel Wakelocks:"));
      for (int i = 0; i < Math.min(3, bs.kernelLocks.size()); i++) {
       BatteryStatsParser.WakelockEntry w = bs.kernelLocks.get(i);
+      long effDur = (wlWinMs > 0L && w.durationMs > wlWinMs) ? wlWinMs : Math.max(0L, w.durationMs);
       wlTxt.append("\n• ").append(w.name).append(" — ")
-       .append(fmtDuration(w.durationMs / 60000.0)).append(" / ").append(w.count).append("×");
+       .append(fmtDuration(effDur / 60000.0)).append(" / ").append(w.count).append("×");
      }
     }
     TextView wv = text(wlTxt.toString(), 11, MUTED, false, Gravity.START);
@@ -3256,8 +3276,15 @@ public class Main extends Activity {
   IntervalEngine.Summary sum24 = IntervalEngine.summarize(rows, nowAn - 86400000L);
   LinearLayout ivCard = card(content, CARD_BG, 14, 12, 10);
   ivCard.addView(text(Lang.pick("Recorded interval analysis","تحليل الفترات المسجلة"), 15, MINT, true, Gravity.START));
+  long latestPtTs = 0L;
+  for (Model.Point pt : rows) if (pt != null && pt.timestamp > latestPtTs) latestPtTs = pt.timestamp;
+  String s24Fresh = BatteryStatsParser.freshnessCode(latestPtTs, nowAn, 2L * 3600_000L, false);
   StringBuilder ivb = new StringBuilder();
-  ivb.append(Lang.pick("Last 24 hr: ","آخر 24 ساعة: ")).append(sum24.totalSamples).append(Lang.pick(" intervals ("," فترة (")).append(sum24.totalMin).append(Lang.pick(" min) • "," د) • ")).append(IntervalEngine.confidenceLabelAr(sum24.confidence));
+  ivb.append(Lang.pick("Last 24h samples (independent from --charged): ", "عينات آخر 24 ساعة (مستقلة عن --charged): "))
+     .append(sum24.totalSamples).append(Lang.pick(" intervals ("," فترة ("))
+     .append(sum24.totalMin).append(Lang.pick(" min coverage) • ", " د تغطية) • "))
+     .append(BatteryStatsParser.freshnessLabel(s24Fresh, false))
+     .append(" • ").append(IntervalEngine.confidenceLabelAr(sum24.confidence));
   if (sum24.stepUncertaintyPctHr > 0) ivb.append(String.format(Locale.US, Lang.pick(" (1-point impact on avg %.2f/hr)"," (أثر نقطة واحدة على المتوسط %.2f/س)"), sum24.stepUncertaintyPctHr));
   if (sum24.allRate >= 0) ivb.append(String.format(Locale.US, Lang.pick("\n• All: %.2f/hr (%d min)","\n• الكل: %.2f/س (%d د)"), sum24.allRate, sum24.totalMin));
   if (sum24.screenOnRate >= 0) ivb.append(String.format(Locale.US, Lang.pick("\n• Screen on: %.2f/hr (%d min)","\n• شاشة مفتوحة: %.2f/س (%d د)"), sum24.screenOnRate, sum24.screenOnMin));
@@ -3348,7 +3375,13 @@ public class Main extends Activity {
   StringBuilder db = new StringBuilder();
   db.append(Lang.pick("• Screen on: ","• الشاشة مفتوحة: ")).append(scrOnCnt > 0 ? fmt(scrOnSum / scrOnCnt) + Lang.pick(" /hr ("," /س (") + scrOnCnt + ")" : "—");
   db.append(Lang.pick("\n• Screen off: ","\n• الشاشة مغلقة: ")).append(scrOffCnt > 0 ? fmt(scrOffSum / scrOffCnt) + Lang.pick(" /hr ("," /س (") + scrOffCnt + ")" : "—");
-  if (bs != null && bs.deepSleepPct >= 0) db.append(String.format(Locale.US, "\n• Deep Sleep: %.1f%%", bs.deepSleepPct));
+  if (bs != null && bs.hasData()) {
+   IdleAnalyzer.IdleReport idrDash = IdleAnalyzer.analyze(bs, -1);
+   String dashFresh = BatteryStatsParser.freshnessCode(lastStatsTime, nowAn, EvidenceValidator.MAX_EVIDENCE_AGE_MS, lastStatsImported);
+   db.append(Lang.pick("\n• Deep Sleep (--charged, ", "\n• السكون العميق (--charged، "))
+     .append(BatteryStatsParser.freshnessLabel(dashFresh, lastStatsImported))
+     .append("): ").append(idrDash.overallNote);
+  }
   if (lastWakes7d >= 0 || totalAlarms > 0) {
    db.append(Lang.pick("\n• Device wakeups: ","\n• إيقاظات الجهاز: "));
    if (lastWakes7d >= 0) db.append(lastWakes7d).append(Lang.pick(" (last 7 days) "," (آخر 7 أيام) "));
