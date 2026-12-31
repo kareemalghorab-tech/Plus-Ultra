@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="eg.kareem.pulse.save"
-    android:versionCode="18"
-    android:versionName="3.4-beta">
+    android:versionCode="19"
+    android:versionName="3.5-beta">
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>

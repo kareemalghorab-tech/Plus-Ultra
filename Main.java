@@ -863,6 +863,9 @@ public class Main extends Activity {
     if (AppController.hasPendingOwnership(appCtx) && ShizukuBridge.hasShizukuPermission(appCtx)) {
      AppController.recoverPending(appCtx);
     }
+    if (AppController.hasActiveLease(appCtx) && ShizukuBridge.hasShizukuPermission(appCtx)) {
+     AppController.reconcileActiveLeases(appCtx);
+    }
    } catch (RuntimeException ignored) {}
   });
  }
@@ -2396,6 +2399,8 @@ public class Main extends Activity {
     Saver.resetEvidence();
     p.edit().putBoolean("exp_auto_advance",false).apply();
     if(ExperimentStore.loadActive(this)!=null&&!ExperimentStore.abortActive(this))msg(Lang.pick("Couldn't restore experiment; check permissions","تعذر استرجاع التجربة، راجع الأذونات"));
+    final Context appCtx = getApplicationContext();
+    BG_EXECUTOR.execute(() -> AppController.reconcileActiveLeases(appCtx));
    }
    drawAndOptimize();
   });
@@ -2407,6 +2412,10 @@ public class Main extends Activity {
    };
    new AlertDialog.Builder(this).setTitle(Lang.pick("Autopilot autonomy level","مستوى استقلالية الطيار الآلي")).setSingleChoiceItems(names, apLevel, (d, which) -> {
     p.edit().putInt("autopilot_level", which).apply();
+    if (which == AppControlEngine.LEVEL_OBSERVE) {
+     final Context appCtx = getApplicationContext();
+     BG_EXECUTOR.execute(() -> AppController.reconcileActiveLeases(appCtx));
+    }
     d.dismiss(); drawAndOptimize();
    }).show();
   });
@@ -2757,7 +2766,11 @@ public class Main extends Activity {
   if (activeAi > 0 || !eStopActive) {
    button(aiCard, eStopActive ? Lang.pick("Resume (clear Stop)","استئناف (إلغاء الإيقاف)") : Lang.pick("Stop all auto app changes","إيقاف كل تعديلات التطبيقات"), eStopActive ? BG_DARK : WHITE, eStopActive ? MINT : CORAL, BORDER, () -> {
     p.edit().putBoolean("autopilot_stop", !eStopActive).apply();
-    if (!eStopActive) Saver.resetEvidence();
+    if (!eStopActive) {
+     Saver.resetEvidence();
+     final Context appCtx = getApplicationContext();
+     BG_EXECUTOR.execute(() -> AppController.reconcileActiveLeases(appCtx));
+    }
     draw();
    });
   }
@@ -3213,6 +3226,64 @@ public class Main extends Activity {
            });
           });
          }
+         pb.setNeutralButton(Lang.pick("Preview L3 (4h)","معاينة L3 (4 س)"), (dd, ww) -> {
+          BG_EXECUTOR.execute(() -> {
+           AppControlEngine.OwnershipRecord exOwn = AppController.loadOwnership(appCtx, targetPkg);
+           boolean ownsL2Now = exOwn != null && AppControlEngine.OWN_APPLIED.equals(exOwn.state)
+            && exOwn.level == AppControlEngine.LEVEL_RARE && exOwn.uid == uid;
+           AppControlEngine.AppAuth l3PreviewAuth = new AppControlEngine.AppAuth(
+            existingAuth.l2Authorized, existingAuth.l2BoundUid, true, uid, existingAuth.verifiedRepeatBgCount);
+           AppControlEngine.GateInput l3In = new AppControlEngine.GateInput(
+            targetPkg, AppControlEngine.LEVEL_RESTRICTED, p.getBoolean("autopilot_stop", false),
+            curSnap.isChargingOrFull(), Saver.isChargingBoundaryActive(),
+            uid, uid < 0, uid < 0, uid >= 0 ? UidResolver.KIND_APP : UidResolver.KIND_UNKNOWN, uid >= 0 ? 1 : 0,
+            verifiedStats, previewIn.appDrain, Saver.evidenceSnapshotWallMs(), java.lang.System.currentTimeMillis(), EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+            false, l3PreviewAuth,
+            AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
+            AppController.collectRuntimeProtected(appCtx), freshBucket, freshBucket, ownsL2Now,
+            Lang.pick("Explicit temporary L3 opt-in (4h lease)","موافقة L3 مؤقتة صريحة (مهلة 4 ساعات)"),
+            uid, previewEpoch, previewGen, previewGen
+           );
+           AppControlEngine.GateResult l3Res = AppControlEngine.evaluateGate(l3In);
+           String l3Text = AppControlEngine.buildPreview(l3In, l3Res, freshBucket);
+           runOnUiIfAlive(() -> {
+            AlertDialog.Builder lb = new AlertDialog.Builder(this)
+             .setTitle(Lang.pick("Preview: L3 Temporary (4h)","معاينة: L3 مؤقت (4 س)"))
+             .setMessage(l3Text)
+             .setNegativeButton(Lang.pick("Cancel","إلغاء"), null);
+            if (l3Res.allowed) {
+             lb.setPositiveButton(Lang.pick("Strong Opt-In & Apply","موافقة مشددة وتطبيق"), (d3, w3) -> {
+              BG_EXECUTOR.execute(() -> {
+               if (!AppController.setL3OptIn(appCtx, targetPkg, uid, true)) {
+                runOnUiIfAlive(() -> msg(Lang.pick("Failed to persist L3 opt-in","تعذّر حفظ موافقة L3")));
+                return;
+               }
+               AppControlEngine.MutationOutcome out3 = AppController.applyControlled(appCtx, l3In, freshBucket);
+               if (out3.ok && out3.record != null) {
+                long aNow3 = java.lang.System.currentTimeMillis();
+                store.upsertAiAction(new AdaptiveAi.ActionRecord(
+                 targetPkg, 2, out3.record.prevBucket, Math.max(0, avg24),
+                 aNow3, -1, AdaptiveAi.STATUS_ACTIVE, 0,
+                 Lang.pick("Temporary L3 opt-in (4h bounded lease)","تقييد L3 مؤقت (مهلة 4 س)")
+                ));
+                String ek3 = FeedbackEngine.buildEventKey(targetPkg, out3.record.uid, aNow3, FeedbackEngine.ACTION_APPLY, out3.record.targetBucket);
+                store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+                 ek3, aNow3, targetPkg, out3.record.uid, FeedbackEngine.ACTION_APPLY,
+                 out3.record.prevBucket, out3.record.targetBucket,
+                 Lang.pick("Temporary L3 opt-in (4h)","موافقة L3 مؤقتة (4 س)"), "high",
+                 Lang.pick("Auto-restores after 4h if unchanged","استرجاع تلقائي بعد 4 س إن لم يُعدَّل"),
+                 Lang.pick("Applied and verified fresh","تم التطبيق والتحقق المباشر"),
+                 FeedbackEngine.OUTCOME_PENDING, FeedbackEngine.RB_NONE, "", true
+                ));
+               }
+               runOnUiIfAlive(() -> { msg(out3.message); draw(); });
+              });
+             });
+            }
+            lb.show();
+           });
+          });
+         });
          pb.show();
         });
        });
@@ -3220,6 +3291,10 @@ public class Main extends Activity {
      }
      db.setNegativeButton(prot ? Lang.pick("Remove protection","إزالة الحماية") : Lang.pick("Add to protection","إضافة للحماية"), (d, i) -> {
       AppController.setUserProtected(this, targetPkg, !prot);
+      if (!prot) {
+       final Context appCtx = getApplicationContext();
+       BG_EXECUTOR.execute(() -> AppController.reconcileActiveLeases(appCtx));
+      }
       msg(prot ? Lang.pick("Protection removed","تمت إزالة الحماية") : Lang.pick("App added to Smart Whitelist","تمت إضافة التطبيق إلى Smart Whitelist"));
       draw();
      });
@@ -3607,9 +3682,26 @@ public class Main extends Activity {
    Lang.pick("\n• Action outcomes (recent log): applied %d • kept %d • rolled back %d • unknown %d • undo %d (no battery-savings claim without device validation)",
              "\n• نتائج الإجراءات (السجل الأخير): مطبّق %d • مثبّت %d • متراجع %d • غير معروف %d • تراجع يدوي %d (لا يوجد ادعاء توفير بدون اختبار جهاز)"),
    fbOut.applied, fbOut.kept, fbOut.rolledBack, fbOut.unknown, fbOut.undo);
+  String leaseTxt = AppController.activeLeaseSummary(this, java.lang.System.currentTimeMillis());
+  if (!leaseTxt.isEmpty()) {
+   fbSummary += Lang.pick("\n\nBounded temporary leases (3.5B):\n", "\n\nالقيود المؤقتة المحددة (3.5B):\n") + leaseTxt;
+  }
   TextView fbTv = text(fbSummary, 11, WHITE, false, Gravity.START);
   fbTv.setPadding(0, dp(5), 0, dp(8));
   fbCard.addView(fbTv);
+  if (dashOwned > 0) {
+   button(fbCard, Lang.pick("Disable & restore owned (", "تعطيل واسترجاع المملوك (") + dashOwned + ")", WHITE, CORAL, BORDER, () -> {
+    final Context appCtx = getApplicationContext();
+    BG_EXECUTOR.execute(() -> {
+     AppControlEngine.RecoveryReport rep = AppController.disableAndRestoreOwned(appCtx);
+     String note = String.format(Locale.US,
+      Lang.pick("Restored: %d • Deferred (no perm): %d • Conflicts: %d • UID mismatch: %d",
+                "مُسترجَع: %d • مؤجّل (بدون إذن): %d • تعارض يدوي: %d • تغيّر UID: %d"),
+      rep.restored, rep.deferred, rep.manualConflicts, rep.identityMismatches);
+     runOnUiIfAlive(() -> { msg(note); draw(); });
+    });
+   });
+  }
   AdaptiveAi.ActionRecord firstActive = null;
   for (AdaptiveAi.ActionRecord ar : dashActions.values()) {
    if (ar != null && AdaptiveAi.STATUS_ACTIVE.equals(ar.status)) { firstActive = ar; break; }

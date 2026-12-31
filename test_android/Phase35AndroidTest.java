@@ -52,6 +52,28 @@ public class Phase35AndroidTest {
   ok(safeNull.liveContextUnknown && safeNull.protectedPackages.contains("com.android.systemui"),
    "Saver.buildDrainEvidenceInput fails safe with unknown live context & core protected set");
 
+  // 3.5B version bump, SQLite v9, and OwnershipRecord v2 lease round-trip on Android classpath
+  ok("3.5-beta".equals(AppVersion.name(null)), "AppVersion fallback name is 3.5-beta");
+  ok(AppVersion.code(null) == 19L, "AppVersion fallback code is 19");
+  ok(Store.DB_VERSION == 9, "SQLite schema compatibility stays v9");
+  long tNow = 1_750_000_000_000L;
+  AppControlEngine.OwnershipRecord rec = new AppControlEngine.OwnershipRecord(
+   "com.example.app", 10200, "active", "rare", AppControlEngine.LEVEL_RARE,
+   AppControlEngine.OWN_APPLIED, tNow, AppControlEngine.computeLeaseExpiry(tNow, AppControlEngine.LEVEL_RARE), "3.5B"
+  );
+  AppControlEngine.OwnershipRecord dec = AppControlEngine.OwnershipRecord.decode(rec.encode());
+  ok(dec != null && dec.leaseExpiresAtMs == tNow + AppControlEngine.DEFAULT_L2_LEASE_MS,
+   "OwnershipRecord v2 bounded lease round-trips on Android classpath");
+  ok(AppControlEngine.hasActiveOrPending(Collections.singletonList(dec)),
+   "hasActiveOrPending detects active v2 lease");
+  AppControlEngine.RuntimeProtected rtRec = new AppControlEngine.RuntimeProtected(
+   false, false, "", null, null, null, null, null, "", "", null, "", "",
+   Collections.singleton("com.example.app")
+  );
+  ok(AppControlEngine.checkProtection("com.example.app", Collections.emptyMap(),
+   Collections.emptySet(), Collections.emptySet(), rtRec).isProtected,
+   "recentApps blocks restriction on Android classpath");
+
   System.out.println("Phase35AndroidTest OK (" + passed + " checks)");
  }
 }

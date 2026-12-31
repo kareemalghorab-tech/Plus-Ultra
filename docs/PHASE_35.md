@@ -41,4 +41,21 @@
 - **No historical per-interval call/playback/silent-navigation flag in SQLite v9:** Active context exclusions protect live/overlapping correlation windows without falsely relabeling older completed intervals.
 - **No external app-update tracking:** Post-update regression checks track Plus Ultra's own `versionCode` boundary only (`plus_ultra_self_only`), never inferring updates to other apps.
 - **Physical-device validation pending:** SM-S741B (Android 17 / API 37) validation is not executed in this remote environment; no real-world battery savings are claimed.
-- **Stopped for review** before starting 3.5B, 3.5C, or 3.5D.
+- **Stopped for review** after 3.5B (before 3.5C/3.5D).
+
+---
+
+### 3.5B — Temporary Bounded Shizuku Standby Control (`3.5-beta`, code `19`)
+
+- **Default observation & explicit opt-in ([`AppControlEngine.java`](../AppControlEngine.java), [`Main.java`](../Main.java)):** L0 observe / L1 recommend remain default. L2 (`rare`) requires explicit per-app L2 authorization + fresh verified single-app evidence; L3 (`restricted`) requires separate strong per-app opt-in + `>= 2` distinct verified background-drain windows (`Saver.recordVerifiedBgEpochs()` now requires `> MIN_ACTION_WINDOW_MS` and keys by epoch + start-minute + end-hour to prevent duplicate counting).
+- **Durable bounded leases (`OwnershipRecord` `v2|`):** Added `leaseExpiresAtMs` (`DEFAULT_L2_LEASE_MS = 12h`, `MAX_L2_LEASE_MS = 24h`, `DEFAULT_L3_LEASE_MS = 4h`, `MAX_L3_LEASE_MS = 6h`), backward-compatible legacy 8-field decode (`leaseExpiresAtMs = 0`), synchronous persistence **before** `writeBucket()`, and fresh cache-bypassed readback verification.
+- **Recent-app & protected-category guards:** Added `recentApps` (`30m` window via `UsageStatsManager` only when `PACKAGE_USAGE_STATS` is already granted — zero new permissions) alongside existing foreground, calls, messaging, media, navigation, banking/auth, health, alarm/calendar, accessibility, VPN, IME, launcher, device admin, user whitelist, and shared/system/unknown UID checks. Fails closed if uncertain or permission is gone.
+- **Automatic restore & restart recovery ([`AppControlEngine.java`](../AppControlEngine.java), [`AppController.java`](../AppController.java), [`BootReceiver.java`](../BootReceiver.java), [`Saver.java`](../Saver.java), [`Main.java`](../Main.java)):** Added `MutationCoordinator.reconcileLeases(LeasePolicy)` and `AppController.reconcileActiveLeases()` / `disableAndRestoreOwned()`. Restores **only owned unchanged settings** on lease expiry, Emergency Stop / disable / L0 observe, protection/recent-app activation, or auth revocation — wired into `BootReceiver` (even when `Saver` is off), `Main.onResume()`, `Saver.run()` / `evaluateAiRollbacks()`, stop/L0 toggles, whitelist addition, and the EN/AR AI dashboard (`fbCard`). Defers safely (preserving ownership) if Shizuku permission is gone; refuses overwrite on `OWN_MANUAL_CONFLICT` or `OWN_IDENTITY_MISMATCH`.
+- **UI & invariants:** Added **Preview L3 (4h)** strong opt-in dialog, bounded-lease status summary, and **Disable & restore owned** button in `fbCard` (EN/AR RTL). No force-stop, no changes to 120Hz, network, notifications, or sync; zero new permissions; SQLite **v9** preserved; `AndroidManifest.xml` & `AppVersion.java` bumped to `3.5-beta` (`versionCode 19`).
+
+### 3.5B Verification Results
+
+- **JVM suites (`bash test.sh`):** **28/28** passed in both `en` and `ar`, including [`Phase35BTest.java`](../Phase35BTest.java) (**37 checks** EN, **37 checks** AR).
+- **APK build & signature (`ANDROID_HOME=/opt/android-sdk bash build.sh`):** `PulseK.apk` (`373K`), **APK Signature Scheme v3** (`1 signer`), SHA-256 `bc9e3e5b523c2b7fca2f325815d880f5236c8455b1466313f4d4cdc7880af13e`.
+- **Android-helper suites (`ANDROID_HOME=/opt/android-sdk bash test_android.sh`):** **6/6** passed (`Phase1AndroidTest`: 100, `Phase2AndroidTest`: 48, `Phase3DAndroidTest`: 22, `Phase3EAndroidTest`: 6, `Phase34AAndroidTest`: 27, `Phase35AndroidTest`: 17).
+- **Stopped for review** before starting 3.5C or 3.5D.

@@ -298,7 +298,9 @@ class Saver {
    EvidenceValidator.MAX_EVIDENCE_AGE_MS
   );
   if (d == null || !d.deltaVerified || d.epoch == null || d.epoch.isEmpty()) return;
-  String windowKey = d.epoch + ":" + (EVIDENCE.lastDeltaEndWallMs() / 3_600_000L);
+  if (d.timeOnBatteryMs <= EvidenceValidator.MIN_ACTION_WINDOW_MS) return;
+  String windowKey = d.epoch + ":" + (EVIDENCE.lastDeltaStartWallMs() / 60_000L)
+   + ":" + (EVIDENCE.lastDeltaEndWallMs() / 3_600_000L);
   for (BatteryStatsParser.AppDrain a : d.topApps) {
    if (!EvidenceValidator.isEligibleForAutoAction(a) || !AppControlEngine.hasPerUidBackgroundEvidence(a, false)) continue;
    int uid = AppController.resolveSingleAppUid(c, a.label);
@@ -323,8 +325,12 @@ class Saver {
  static long evidenceDeltaStartWallMs() { return EVIDENCE.lastDeltaStartWallMs(); }
 
  private static void evaluateAiRollbacks(Context c, List<Model.Point> rows) {
-  if (rows == null || rows.isEmpty()) return;
   synchronized (Saver.class) {
+   try {
+    if (AppController.hasPendingOwnership(c)) AppController.recoverPending(c);
+    if (AppController.hasActiveLease(c)) AppController.reconcileActiveLeases(c);
+   } catch (RuntimeException ignored) {}
+   if (rows == null || rows.isEmpty()) return;
    try {
     Store store = Store.get(c);
     Map<String, AdaptiveAi.ActionRecord> actions = store.loadAiActions();
@@ -446,11 +452,13 @@ class Saver {
   } catch (Exception ignored) {
   }
 
-  // Evaluate active Adaptive AI actions only when there is actually an applied action (PERF-05)
-  if(isActive&&!stop&&!paused&&rows!=null&&!rows.isEmpty()&&!checking.get()&&hasActiveAiActions(c)&&checking.compareAndSet(false,true)){
-   final List<Model.Point> snapshot=rows;
-   Context app=c.getApplicationContext();
-   Thread reviewThread=new Thread(()->{try{evaluateAiRollbacks(app,snapshot);}finally{checking.set(false);}},"PulseReview");
+  // Reconcile bounded leases (expiry, disable, protection, crash recovery) and active AI actions (PERF-05)
+  boolean needLeaseWork = AppController.hasAnyOwnership(c);
+  boolean needAiReview = isActive && !stop && !paused && rows != null && !rows.isEmpty() && hasActiveAiActions(c);
+  if ((needLeaseWork || needAiReview) && !checking.get() && checking.compareAndSet(false, true)) {
+   final List<Model.Point> snapshot = rows;
+   Context app = c.getApplicationContext();
+   Thread reviewThread = new Thread(() -> { try { evaluateAiRollbacks(app, snapshot); } finally { checking.set(false); } }, "PulseReview");
    reviewThread.setDaemon(true);
    reviewThread.start();
   }
