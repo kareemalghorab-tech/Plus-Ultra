@@ -258,6 +258,9 @@ class AppController {
  }
 
  static AppControlEngine.RuntimeProtected collectRuntimeProtected(Context c) {
+  if (c == null) return AppControlEngine.RuntimeProtected.unknown();
+  long now = System.currentTimeMillis();
+  boolean audioKnown = false;
   boolean inCall = false;
   boolean mediaActive = false;
   HashSet<String> a11y = new HashSet<>();
@@ -273,8 +276,11 @@ class AppController {
     int mode = am.getMode();
     inCall = (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_RINGTONE);
     mediaActive = am.isMusicActive();
+    audioKnown = true;
    }
-  } catch (Exception ignored) {}
+  } catch (RuntimeException ignored) {
+   audioKnown = false;
+  }
   try {
    AccessibilityManager acm = c.getSystemService(AccessibilityManager.class);
    if (acm != null) {
@@ -322,29 +328,45 @@ class AppController {
    String s = Telephony.Sms.getDefaultSmsPackage(c);
    if (s != null) sms = s;
   } catch (Exception ignored) {}
+  boolean recentAvail = false;
+  String activeFg = "";
+  long bestFgTs = 0L;
   HashSet<String> recent = new HashSet<>();
   try {
    if (TipsEngine.hasUsageStats(c)) {
     android.app.usage.UsageStatsManager usm = c.getSystemService(android.app.usage.UsageStatsManager.class);
-    long now = System.currentTimeMillis();
     if (usm != null && now > AppControlEngine.RECENT_APP_WINDOW_MS) {
      long start = now - AppControlEngine.RECENT_APP_WINDOW_MS;
+     long fgCutoff = now - 2L * 60_000L;
      List<android.app.usage.UsageStats> stats = usm.queryUsageStats(
       android.app.usage.UsageStatsManager.INTERVAL_BEST, start, now
      );
-     if (stats != null) {
+     if (stats != null && !stats.isEmpty()) {
+      recentAvail = true;
       for (android.app.usage.UsageStats us : stats) {
-       if (us != null && us.getPackageName() != null && us.getLastTimeUsed() >= start) {
+       if (us == null || us.getPackageName() == null) continue;
+       long lastUsed = us.getLastTimeUsed();
+       if (lastUsed >= start) {
         recent.add(us.getPackageName());
+        if (lastUsed >= fgCutoff && lastUsed >= bestFgTs) {
+         bestFgTs = lastUsed;
+         activeFg = us.getPackageName();
+        }
        }
       }
      }
     }
    }
-  } catch (RuntimeException ignored) {}
+  } catch (RuntimeException ignored) {
+   recentAvail = false;
+   recent.clear();
+   activeFg = "";
+  }
+  boolean navGuardActive = Saver.isNavigationGuardActive(c, now);
   return new AppControlEngine.RuntimeProtected(
-   inCall, mediaActive, "", Collections.emptySet(), Collections.emptySet(), Collections.emptySet(),
-   a11y, vpn, ime, launcher, admins, dialer, sms, recent
+   inCall, mediaActive, activeFg, Collections.emptySet(), Collections.emptySet(), Collections.emptySet(),
+   a11y, vpn, ime, launcher, admins, dialer, sms, recent,
+   recentAvail, audioKnown, navGuardActive
   );
  }
 
@@ -444,7 +466,7 @@ class AppController {
      collectRuntimeProtected(app), in.expectedBucket, liveFreshBucket,
      in.ownsExistingL2, in.reasonSummary,
      in.expectedUid > 0 ? in.expectedUid : in.currentUid,
-     in.expectedEpoch, in.expectedEvidenceGen, freshGen
+     in.expectedEpoch, in.expectedEvidenceGen, freshGen, true
     );
     return AppControlEngine.evaluateGate(live);
    }
@@ -502,7 +524,7 @@ class AppController {
    false, getAppAuth(c, pkg, uid),
    getAllPolicies(c), getUserAddedWhitelist(c), getUserRemovedWhitelist(c),
    collectRuntimeProtected(c), expected, null, false, "",
-   uid, epoch, gen, gen
+   uid, epoch, gen, gen, true
   );
   return applyControlled(c, in, expected).ok;
  }

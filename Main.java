@@ -2353,7 +2353,7 @@ public class Main extends Activity {
      AppController.getAppAuth(appCtx, dec.pkg, uid),
      AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
      AppController.collectRuntimeProtected(appCtx), prevBucket, prevBucket, false, dec.reason,
-     uid, Saver.evidenceEpoch(), Saver.evidenceGeneration(), Saver.evidenceGeneration()
+     uid, Saver.evidenceEpoch(), Saver.evidenceGeneration(), Saver.evidenceGeneration(), true
     );
     AppControlEngine.MutationOutcome out = AppController.applyControlled(appCtx, in, prevBucket);
     if (out.ok && out.record != null) {
@@ -3182,7 +3182,7 @@ public class Main extends Activity {
          AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
          AppController.collectRuntimeProtected(appCtx), freshBucket, freshBucket, false,
          Lang.pick("Manual BatteryStats review","مراجعة BatteryStats يدوية"),
-         uid, previewEpoch, previewGen, previewGen
+         uid, previewEpoch, previewGen, previewGen, true
         );
         AppControlEngine.GateResult res = AppControlEngine.evaluateGate(previewIn);
         String previewText = AppControlEngine.buildPreview(previewIn, res, freshBucket);
@@ -3242,7 +3242,7 @@ public class Main extends Activity {
             AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
             AppController.collectRuntimeProtected(appCtx), freshBucket, freshBucket, ownsL2Now,
             Lang.pick("Explicit temporary L3 opt-in (4h lease)","موافقة L3 مؤقتة صريحة (مهلة 4 ساعات)"),
-            uid, previewEpoch, previewGen, previewGen
+            uid, previewEpoch, previewGen, previewGen, true
            );
            AppControlEngine.GateResult l3Res = AppControlEngine.evaluateGate(l3In);
            String l3Text = AppControlEngine.buildPreview(l3In, l3Res, freshBucket);

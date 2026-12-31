@@ -73,6 +73,12 @@ public class Phase35AndroidTest {
   ok(AppControlEngine.checkProtection("com.example.app", Collections.emptyMap(),
    Collections.emptySet(), Collections.emptySet(), rtRec).isProtected,
    "recentApps blocks restriction on Android classpath");
+  AppControlEngine.RuntimeProtected rtNullCtx = AppController.collectRuntimeProtected(null);
+  ok(!rtNullCtx.recentUsageAvailable && !rtNullCtx.audioStateKnown,
+   "collectRuntimeProtected(null) returns fail-closed unknown runtime");
+  ok("recent_usage_unavailable".equals(
+   AppControlEngine.evaluateRuntimeValidity(rtNullCtx, AppControlEngine.LEVEL_RARE).reasonCode),
+   "evaluateRuntimeValidity denies L2 on unknown runtime");
 
   System.out.println("Phase35AndroidTest OK (" + passed + " checks)");
  }

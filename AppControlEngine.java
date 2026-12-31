@@ -29,6 +29,7 @@ final class AppControlEngine {
  static final int LEVEL_RESTRICTED = 3;
 
  static final int MIN_L3_VERIFIED_REPEATS = 2;
+ static final int MIN_AUTO_VERIFIED_REPEATS = 2;
 
  static final String OWN_PENDING_WRITE = "pending_write";
  static final String OWN_APPLIED = "applied";
@@ -205,6 +206,9 @@ final class AppControlEngine {
   final String defaultDialer;
   final String defaultSms;
   final Set<String> recentApps;
+  final boolean recentUsageAvailable;
+  final boolean audioStateKnown;
+  final boolean navigationGuardActive;
 
   RuntimeProtected(boolean inActiveCall, boolean mediaPlaybackActive, String activeForegroundPkg,
                    Set<String> activeCalls, Set<String> activeMedia, Set<String> activeNavigation,
@@ -213,7 +217,8 @@ final class AppControlEngine {
                    String defaultDialer, String defaultSms) {
    this(inActiveCall, mediaPlaybackActive, activeForegroundPkg,
     activeCalls, activeMedia, activeNavigation, accessibilityServices, vpnApps,
-    defaultIme, defaultLauncher, deviceAdmins, defaultDialer, defaultSms, null);
+    defaultIme, defaultLauncher, deviceAdmins, defaultDialer, defaultSms, null,
+    true, true, false);
   }
 
   RuntimeProtected(boolean inActiveCall, boolean mediaPlaybackActive, String activeForegroundPkg,
@@ -221,6 +226,18 @@ final class AppControlEngine {
                    Set<String> accessibilityServices, Set<String> vpnApps,
                    String defaultIme, String defaultLauncher, Set<String> deviceAdmins,
                    String defaultDialer, String defaultSms, Set<String> recentApps) {
+   this(inActiveCall, mediaPlaybackActive, activeForegroundPkg,
+    activeCalls, activeMedia, activeNavigation, accessibilityServices, vpnApps,
+    defaultIme, defaultLauncher, deviceAdmins, defaultDialer, defaultSms, recentApps,
+    true, true, false);
+  }
+
+  RuntimeProtected(boolean inActiveCall, boolean mediaPlaybackActive, String activeForegroundPkg,
+                   Set<String> activeCalls, Set<String> activeMedia, Set<String> activeNavigation,
+                   Set<String> accessibilityServices, Set<String> vpnApps,
+                   String defaultIme, String defaultLauncher, Set<String> deviceAdmins,
+                   String defaultDialer, String defaultSms, Set<String> recentApps,
+                   boolean recentUsageAvailable, boolean audioStateKnown, boolean navigationGuardActive) {
    this.inActiveCall = inActiveCall;
    this.mediaPlaybackActive = mediaPlaybackActive;
    this.activeForegroundPkg = safeStr(activeForegroundPkg);
@@ -235,10 +252,21 @@ final class AppControlEngine {
    this.defaultDialer = safeStr(defaultDialer);
    this.defaultSms = safeStr(defaultSms);
    this.recentApps = safeSet(recentApps);
+   this.recentUsageAvailable = recentUsageAvailable;
+   this.audioStateKnown = audioStateKnown;
+   this.navigationGuardActive = navigationGuardActive;
   }
 
+  /** Backward-compatible synthetic clear runtime for legacy pure-Java fixtures (never used in production). */
   static RuntimeProtected empty() {
-   return new RuntimeProtected(false, false, "", null, null, null, null, null, "", "", null, "", "", null);
+   return new RuntimeProtected(false, false, "", null, null, null, null, null, "", "", null, "", "", null,
+    true, true, false);
+  }
+
+  /** Fail-closed runtime state returned when Context or platform signals are unavailable. */
+  static RuntimeProtected unknown() {
+   return new RuntimeProtected(false, false, "", null, null, null, null, null, "", "", null, "", "", null,
+    false, false, false);
   }
 
   private static String safeStr(String s) { return s == null ? "" : s; }
@@ -455,6 +483,7 @@ final class AppControlEngine {
   final String expectedEpoch;       // non-empty when captured at preview/plan time
   final long expectedEvidenceGen;   // >0 when captured at preview/plan time
   final long actualEvidenceGen;     // >0 when supplied at apply time
+  final boolean requireRepeatedEvidence; // true for all production automated L2/L3 changes
 
   GateInput(String pkg, int requestedLevel, boolean emergencyStop, boolean charging, boolean chargingBoundary,
             int currentUid, boolean sharedUid, boolean isSystemUid, int uidKind, int uidPackageCount,
@@ -468,7 +497,7 @@ final class AppControlEngine {
     currentUid, sharedUid, isSystemUid, uidKind, uidPackageCount, stats, appDrain,
     snapshotWallMs, nowWallMs, maxEvidenceAgeMs, repeatReviewFlag, auth,
     userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, liveBucket,
-    ownsExistingL2, reasonSummary, -1, "", 0L, 0L);
+    ownsExistingL2, reasonSummary, -1, "", 0L, 0L, false);
   }
 
   GateInput(String pkg, int requestedLevel, boolean emergencyStop, boolean charging, boolean chargingBoundary,
@@ -480,6 +509,23 @@ final class AppControlEngine {
             RuntimeProtected runtime, String expectedBucket, String liveBucket,
             boolean ownsExistingL2, String reasonSummary,
             int expectedUid, String expectedEpoch, long expectedEvidenceGen, long actualEvidenceGen) {
+   this(pkg, requestedLevel, emergencyStop, charging, chargingBoundary,
+    currentUid, sharedUid, isSystemUid, uidKind, uidPackageCount, stats, appDrain,
+    snapshotWallMs, nowWallMs, maxEvidenceAgeMs, repeatReviewFlag, auth,
+    userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, liveBucket,
+    ownsExistingL2, reasonSummary, expectedUid, expectedEpoch, expectedEvidenceGen, actualEvidenceGen, false);
+  }
+
+  GateInput(String pkg, int requestedLevel, boolean emergencyStop, boolean charging, boolean chargingBoundary,
+            int currentUid, boolean sharedUid, boolean isSystemUid, int uidKind, int uidPackageCount,
+            BatteryStatsParser.Report stats, BatteryStatsParser.AppDrain appDrain,
+            long snapshotWallMs, long nowWallMs, long maxEvidenceAgeMs,
+            boolean repeatReviewFlag, AppAuth auth,
+            Map<String, String> userPolicies, Set<String> wlAdded, Set<String> wlRemoved,
+            RuntimeProtected runtime, String expectedBucket, String liveBucket,
+            boolean ownsExistingL2, String reasonSummary,
+            int expectedUid, String expectedEpoch, long expectedEvidenceGen, long actualEvidenceGen,
+            boolean requireRepeatedEvidence) {
    this.pkg = pkg;
    this.requestedLevel = requestedLevel;
    this.emergencyStop = emergencyStop;
@@ -500,7 +546,7 @@ final class AppControlEngine {
    this.userPolicies = userPolicies;
    this.wlAdded = wlAdded;
    this.wlRemoved = wlRemoved;
-   this.runtime = runtime == null ? RuntimeProtected.empty() : runtime;
+   this.runtime = runtime == null ? RuntimeProtected.unknown() : runtime;
    this.expectedBucket = expectedBucket;
    this.liveBucket = liveBucket;
    this.ownsExistingL2 = ownsExistingL2;
@@ -509,6 +555,7 @@ final class AppControlEngine {
    this.expectedEpoch = expectedEpoch == null ? "" : expectedEpoch;
    this.expectedEvidenceGen = expectedEvidenceGen;
    this.actualEvidenceGen = actualEvidenceGen;
+   this.requireRepeatedEvidence = requireRepeatedEvidence;
   }
 
   GateInput withLiveBucket(String freshBucket) {
@@ -516,7 +563,7 @@ final class AppControlEngine {
     currentUid, sharedUid, isSystemUid, uidKind, uidPackageCount, stats, appDrain,
     snapshotWallMs, nowWallMs, maxEvidenceAgeMs, repeatReviewFlag, auth,
     userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, freshBucket, ownsExistingL2, reasonSummary,
-    expectedUid, expectedEpoch, expectedEvidenceGen, actualEvidenceGen);
+    expectedUid, expectedEpoch, expectedEvidenceGen, actualEvidenceGen, requireRepeatedEvidence);
   }
  }
 
@@ -548,6 +595,39 @@ final class AppControlEngine {
   boolean radio = BatteryStatsParser.isMetricUsable(a.radioState) && a.mobileRadioMs >= 5 * 60_000L;
   boolean bgEnergy = BatteryStatsParser.isMetricUsable(a.bgEnergyState) && a.bgMah > 0.0;
   return wl || alarm || job || radio || bgEnergy || repeatReviewFlag;
+ }
+
+ /**
+  * Fail-closed global runtime evidence check for L2/L3 mutations only.
+  * Never called by undo/restore/rollback/recovery.
+  */
+ static GateResult evaluateRuntimeValidity(RuntimeProtected rt, int requestedLevel) {
+  if (rt == null) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "runtime_evidence_missing",
+    Lang.pick("Runtime safety state unavailable — blocking restriction.", "حالة الأمان الفوري غير متاحة — تم منع التقييد."));
+  }
+  if (!rt.recentUsageAvailable) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "recent_usage_unavailable",
+    Lang.pick("Recent-use visibility unavailable (Usage Access missing, empty, or failed) — blocking restriction.",
+              "رؤية التطبيقات المستخدمة مؤخرًا غير متاحة (إذن الاستخدام مفقود أو فارغ أو فشل) — تم منع التقييد."));
+  }
+  if (!rt.audioStateKnown) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "audio_state_unknown",
+    Lang.pick("Audio/call state unknown — blocking restriction safely.", "حالة الصوت/المكالمات غير معروفة — تم منع التقييد بأمان."));
+  }
+  if (rt.inActiveCall) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "active_call",
+    Lang.pick("Active call detected — pausing app restrictions.", "تم رصد مكالمة نشطة — تم إيقاف تقييد التطبيقات مؤقتًا."));
+  }
+  if (rt.mediaPlaybackActive) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "active_media",
+    Lang.pick("Active media playback detected — pausing app restrictions.", "تم رصد تشغيل وسائط نشط — تم إيقاف تقييد التطبيقات مؤقتًا."));
+  }
+  if (rt.navigationGuardActive) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "navigation_guard_active",
+    Lang.pick("Navigation guard is active — pausing app restrictions.", "حارس الملاحة نشط — تم إيقاف تقييد التطبيقات مؤقتًا."));
+  }
+  return null;
  }
 
  /** Fail-closed policy, identity, evidence, authorization, and live-bucket gate. */
@@ -641,6 +721,11 @@ final class AppControlEngine {
    return deny(in.requestedLevel, LEVEL_RECOMMEND, "missing_bg_evidence",
     Lang.pick("No verified per-UID background evidence (cumulative mAh alone is insufficient).", "لا توجد أدلة استنزاف خلفية موثّقة لكل UID (mAh التراكمي وحده لا يكفي)."));
   }
+  // Global runtime evidence validity (denies L2/L3 when uncertain or active call/media/nav guard).
+  GateResult rtErr = evaluateRuntimeValidity(in.runtime, in.requestedLevel);
+  if (rtErr != null) {
+   return rtErr;
+  }
 
   // Authorization checks (strict positive UID binding — never accept unbound <= 0 auth).
   if (in.requestedLevel == LEVEL_RARE) {
@@ -651,6 +736,13 @@ final class AppControlEngine {
    if (in.auth.l2BoundUid <= 0 || in.auth.l2BoundUid != in.currentUid) {
     return deny(LEVEL_RARE, LEVEL_RECOMMEND, "identity_changed",
      Lang.pick("App UID missing or changed since authorization — re-authorize required.", "UID الخاص بالتطبيق مفقود أو تغيّر بعد التفويض — يلزم إعادة التفويض."));
+   }
+   if (in.requireRepeatedEvidence && in.auth.verifiedRepeatBgCount < MIN_AUTO_VERIFIED_REPEATS) {
+    return deny(LEVEL_RARE, LEVEL_RECOMMEND, "insufficient_repeated_evidence",
+     String.format(Locale.US,
+      Lang.pick("Automated changes require ≥%d verified repeat background-drain windows (got %d).",
+                "تتطلب التعديلات الآلية ≥%d فترات استنزاف خلفية موثّقة ومتكررة (المتاح %d)."),
+      MIN_AUTO_VERIFIED_REPEATS, in.auth.verifiedRepeatBgCount));
    }
   } else {
    // L3 requires separate strong opt-in AND repeated verified per-UID background evidence!
@@ -912,7 +1004,8 @@ final class AppControlEngine {
      input.repeatReviewFlag, input.auth, input.userPolicies, input.wlAdded, input.wlRemoved,
      input.runtime, effectiveExpected, liveBefore, ownsL2, input.reasonSummary,
      input.expectedUid > 0 ? input.expectedUid : input.currentUid,
-     input.expectedEpoch, input.expectedEvidenceGen, input.actualEvidenceGen
+     input.expectedEpoch, input.expectedEvidenceGen, input.actualEvidenceGen,
+     input.requireRepeatedEvidence
     );
     GateResult gate = backend.recheckGate(recheckIn, liveBefore);
     if (gate == null || !gate.allowed || gate.targetBucket.isEmpty()) {

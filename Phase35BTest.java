@@ -331,6 +331,97 @@ public class Phase35BTest {
      && "restricted".equals(fb3.liveBuckets.get("com.example.heavy")),
    "L3 applies restricted with 4h bounded lease when opted-in and >=2 distinct repeat windows");
 
+  // 15) Pre-APK safety correction: explicit runtime evidence validity (ALL negative paths deny L2 & L3)
+  AppControlEngine.RuntimeProtected rtNoUsage = new AppControlEngine.RuntimeProtected(
+   false, false, "", null, null, null, null, null, "", "", null, "", "", null,
+   false, true, false);
+  AppControlEngine.RuntimeProtected rtNoAudio = new AppControlEngine.RuntimeProtected(
+   false, false, "", null, null, null, null, null, "", "", null, "", "", null,
+   true, false, false);
+  AppControlEngine.RuntimeProtected rtCall = new AppControlEngine.RuntimeProtected(
+   true, false, "", null, null, null, null, null, "", "", null, "", "", null,
+   true, true, false);
+  AppControlEngine.RuntimeProtected rtMedia = new AppControlEngine.RuntimeProtected(
+   false, true, "", null, null, null, null, null, "", "", null, "", "", null,
+   true, true, false);
+  AppControlEngine.RuntimeProtected rtNavGuard = new AppControlEngine.RuntimeProtected(
+   false, false, "", null, null, null, null, null, "", "", null, "", "", null,
+   true, true, true);
+  AppControlEngine.RuntimeProtected rtValidClear = new AppControlEngine.RuntimeProtected(
+   false, false, "com.other.active", null, null, null, null, null, "", "", null, "", "",
+   Collections.singleton("com.other.recent"), true, true, false);
+
+  int[] autoLevels = { AppControlEngine.LEVEL_RARE, AppControlEngine.LEVEL_RESTRICTED };
+  AppControlEngine.AppAuth fullAuth2 = new AppControlEngine.AppAuth(true, 10250, true, 10250, 2);
+  for (int lvl : autoLevels) {
+   ok("recent_usage_unavailable".equals(AppControlEngine.evaluateGate(
+    baseInput("com.example.drain", 10250, lvl, fullAuth2, null, t0)).reasonCode),
+    "null runtime fails closed with recent_usage_unavailable on L" + lvl);
+   ok("recent_usage_unavailable".equals(AppControlEngine.evaluateGate(
+    baseInput("com.example.drain", 10250, lvl, fullAuth2, AppControlEngine.RuntimeProtected.unknown(), t0)).reasonCode),
+    "unknown runtime fails closed on L" + lvl);
+   ok("recent_usage_unavailable".equals(AppControlEngine.evaluateGate(
+    baseInput("com.example.drain", 10250, lvl, fullAuth2, rtNoUsage, t0)).reasonCode),
+    "missing/empty Usage Access denies L" + lvl);
+   ok("audio_state_unknown".equals(AppControlEngine.evaluateGate(
+    baseInput("com.example.drain", 10250, lvl, fullAuth2, rtNoAudio, t0)).reasonCode),
+    "unknown audio state denies L" + lvl);
+   ok("active_call".equals(AppControlEngine.evaluateGate(
+    baseInput("com.example.drain", 10250, lvl, fullAuth2, rtCall, t0)).reasonCode),
+    "active call denies L" + lvl);
+   ok("active_media".equals(AppControlEngine.evaluateGate(
+    baseInput("com.example.drain", 10250, lvl, fullAuth2, rtMedia, t0)).reasonCode),
+    "active media denies L" + lvl);
+   ok("navigation_guard_active".equals(AppControlEngine.evaluateGate(
+    baseInput("com.example.drain", 10250, lvl, fullAuth2, rtNavGuard, t0)).reasonCode),
+    "navigation guard active denies L" + lvl);
+  }
+
+  // L0 observe & L1 recommend are NOT blocked by unavailable runtime signals
+  ok(AppControlEngine.evaluateGate(
+   baseInput("com.example.drain", 10250, AppControlEngine.LEVEL_OBSERVE, AppControlEngine.AppAuth.none(),
+    AppControlEngine.RuntimeProtected.unknown(), t0)).allowed, "L0 observe allowed with unknown runtime");
+  ok(AppControlEngine.evaluateGate(
+   baseInput("com.example.drain", 10250, AppControlEngine.LEVEL_RECOMMEND, AppControlEngine.AppAuth.none(),
+    AppControlEngine.RuntimeProtected.unknown(), t0)).allowed, "L1 recommend allowed with unknown runtime");
+
+  // 16) Repeated verified evidence enforced for automated L2 changes (requireRepeatedEvidence = true)
+  BatteryStatsParser.Report repAuto = verifiedStats("com.example.drain", 10250, t0);
+  AppControlEngine.AppAuth auth1Only = new AppControlEngine.AppAuth(true, 10250, false, -1, 1);
+  AppControlEngine.GateInput autoL2One = new AppControlEngine.GateInput(
+   "com.example.drain", AppControlEngine.LEVEL_RARE, false, false, false,
+   10250, false, false, UidResolver.KIND_APP, 1,
+   repAuto, repAuto.topApps.get(0), t0 - 60_000L, t0, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+   false, auth1Only, Collections.emptyMap(), Collections.emptySet(), Collections.emptySet(),
+   rtValidClear, "active", "active", false, "auto L2",
+   10250, "epoch-35b", 1L, 1L, true
+  );
+  AppControlEngine.GateResult resAutoL2One = AppControlEngine.evaluateGate(autoL2One);
+  ok(!resAutoL2One.allowed && "insufficient_repeated_evidence".equals(resAutoL2One.reasonCode),
+   "automated L2 denied with only 1 verified window");
+
+  // Valid flow: explicit runtime validity + >=2 distinct verified windows + no active call/media/nav guard
+  AppControlEngine.GateInput autoL2Two = new AppControlEngine.GateInput(
+   "com.example.drain", AppControlEngine.LEVEL_RARE, false, false, false,
+   10250, false, false, UidResolver.KIND_APP, 1,
+   repAuto, repAuto.topApps.get(0), t0 - 60_000L, t0, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+   false, fullAuth2, Collections.emptyMap(), Collections.emptySet(), Collections.emptySet(),
+   rtValidClear, "active", "active", false, "auto L2",
+   10250, "epoch-35b", 1L, 1L, true
+  );
+  FakeBackend fbValid = new FakeBackend();
+  fbValid.now = t0;
+  fbValid.liveUids.put("com.example.drain", 10250);
+  fbValid.liveBuckets.put("com.example.drain", "active");
+  AppControlEngine.MutationOutcome outValid = new AppControlEngine.MutationCoordinator(fbValid).apply(autoL2Two, "active");
+  ok(outValid.ok && "rare".equals(fbValid.liveBuckets.get("com.example.drain")),
+   "valid production flow passes with verified runtime + >=2 repeat windows");
+
+  // Undo/restore is NEVER blocked by unknown runtime / missing Usage Access / active call/media/nav guard
+  AppControlEngine.MutationOutcome outUndo = new AppControlEngine.MutationCoordinator(fbValid).rollback("com.example.drain", "user_undo");
+  ok(outUndo.ok && "active".equals(fbValid.liveBuckets.get("com.example.drain")),
+   "undo/restore succeeds unconditionally for owned unchanged app regardless of runtime flags");
+
   System.out.println("Phase35BTest passed " + passed + " checks");
  }
 }
