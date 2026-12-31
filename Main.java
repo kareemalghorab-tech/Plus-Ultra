@@ -732,6 +732,10 @@ public class Main extends Activity {
   long curVerCode = AppVersion.code(this);
   String curVerName = AppVersion.name(this);
   long nowVerMs = java.lang.System.currentTimeMillis();
+  try {
+   long installed = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
+   if (installed > 0 && installed <= nowVerMs) nowVerMs = installed;
+  } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException ignored) {}
   long prevVerCode = p.getLong("tracked_version_code", -1L);
   List<VersionHistory.Boundary> vHist = VersionHistory.decode(p.getString("version_history", ""));
   List<VersionHistory.Boundary> vNext = VersionHistory.recordIfChanged(vHist, curVerCode, curVerName, nowVerMs);
@@ -742,7 +746,7 @@ public class Main extends Activity {
    verEd.putLong("tracked_version_code", curVerCode)
     .putLong("app_version_changed_at", nowVerMs);
   }
-  if (vNext.size() != vHist.size()) {
+  if (!VersionHistory.encode(vNext).equals(VersionHistory.encode(vHist))) {
    verEd.putString("version_history", VersionHistory.encode(vNext));
   }
   verEd.apply();

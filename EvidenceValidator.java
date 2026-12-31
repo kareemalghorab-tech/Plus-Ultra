@@ -217,7 +217,9 @@ final class EvidenceValidator {
    clearDecisionState(reasonCode == null || reasonCode.isEmpty() ? "invalidated" : reasonCode);
   }
 
+  private PersistedBaseline pendingRestart;
   private void clearDecisionState(String code) {
+   pendingRestart = null;
    decisionBaseline = null;
    decisionDiff = null;
    decisionBaselineElapsedMs = -1L;
@@ -271,6 +273,19 @@ final class EvidenceValidator {
     return new Result(GRADE_RECOMMEND, false, "missing_epoch", reasonText("missing_epoch"));
    }
 
+   if (pendingRestart != null) {
+    PersistedBaseline old = pendingRestart;
+    pendingRestart = null;
+    String reason = !old.epoch.equals(r.epoch) ? "epoch_changed"
+      : (!Double.isFinite(r.timeOnBatteryMs) || r.timeOnBatteryMs < old.timeOnBatteryMs) ? "time_rollback"
+      : nowElapsedMs < old.baselineElapsedMs || nowWallMs < old.baselineWallMs ? "invalid_timing"
+      : nowElapsedMs - old.baselineElapsedMs > MAX_DIFF_GAP_MS ? "window_too_long"
+      : Math.abs((nowWallMs-old.baselineWallMs)-(nowElapsedMs-old.baselineElapsedMs)) > PersistedBaseline.MAX_CLOCK_DRIFT_MS ? "clock_drift" : "";
+    if (!reason.isEmpty()) {
+     clearDecisionState(reason);
+     return new Result(GRADE_INFO, false, reason, reasonText(reason));
+    }
+   }
    if (decisionBaseline == null || decisionBaselineElapsedMs < 0L) {
     decisionBaseline = r;
     decisionBaselineElapsedMs = nowElapsedMs;
@@ -493,7 +508,7 @@ final class EvidenceValidator {
    if (bootCount < 0 || curBootCount < 0) return "boot_count_unavailable";
    if (bootCount != curBootCount) return "reboot_detected";
    if (chargingFlag != 0 || curChargingFlag != 0) return "charging_boundary";
-   if (chargeCounter > 0 && curChargeCounter > 0 && curChargeCounter > chargeCounter + CHARGE_BURST_DELTA_UAH) {
+   if (chargeCounter > 0 && curChargeCounter > 0 && curChargeCounter > (long)chargeCounter + CHARGE_BURST_DELTA_UAH) {
     return "charge_burst";
    }
    if (nowElapsedMs < baselineElapsedMs) return "invalid_timing";
@@ -525,6 +540,7 @@ final class EvidenceValidator {
   }
   // Continuity confirmed: record restored metadata WITHOUT fabricating any stale per-UID diff or auto action.
   synchronized (tracker) {
+   tracker.pendingRestart = pb;
    tracker.decisionBaseline = null;
    tracker.decisionDiff = null;
    tracker.decisionBaselineElapsedMs = pb.baselineElapsedMs;

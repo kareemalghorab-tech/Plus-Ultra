@@ -102,6 +102,13 @@ public class Phase35B1Test {
   ok(resOk.eligible && "baseline_restored".equals(resOk.reasonCode) && !trOk.hasDecisionDiff(),
    "valid restart restores continuity metadata WITHOUT fabricating stale auto diff");
 
+  seed.epoch = "different";
+  ok("epoch_changed".equals(trOk.recordSnapshot(seed, 1300001L, t0+1200001L).reasonCode)
+   && !trOk.hasDecisionDiff(), "new epoch rejected after restart");
+  seed.epoch = "ep-restart-1";
+  EvidenceValidator.restoreBaselineInto(trOk, enc, 42, 0, 3480000, 1300000L, t0+1200000L, EvidenceValidator.MAX_DIFF_GAP_MS);
+  ok("baseline_seeded".equals(trOk.recordSnapshot(seed, 1300001L, t0+1200001L).reasonCode)
+   && !trOk.hasDecisionDiff(), "same epoch requires fresh per-UID evidence");
   // Reject on reboot (bootCount changed)
   EvidenceValidator.Tracker trReboot = new EvidenceValidator.Tracker();
   ok("reboot_detected".equals(EvidenceValidator.restoreBaselineInto(

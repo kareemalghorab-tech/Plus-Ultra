@@ -115,7 +115,7 @@ class Saver {
   if (c == null) return;
   try {
    int chg = (b != null && b.isChargingOrFull()) ? 1 : 0;
-   int cc = b != null ? b.chargeCounter : -1;
+   int cc = b != null && b.chargeCounterUah > 0 && b.chargeCounterUah <= Integer.MAX_VALUE ? (int)b.chargeCounterUah : -1;
    EvidenceValidator.PersistedBaseline pb = EvidenceValidator.exportBaselineFrom(
     EVIDENCE, currentBootCount(c), chg, cc, nowWall);
    if (pb != null) {
@@ -127,7 +127,7 @@ class Saver {
  /** Restores bounded minimal baseline metadata after process death; invalidates on reboot/charge/drift. */
  static synchronized EvidenceValidator.Result restoreBaselineIfNeeded(Context c) {
   if (c == null) return new EvidenceValidator.Result(EvidenceValidator.GRADE_INFO, false, "baseline_missing", "");
-  if (EVIDENCE.currentEpoch() != null && !EVIDENCE.currentEpoch().isEmpty()) {
+  if (!EVIDENCE.currentEpoch().isEmpty() || "baseline_restored".equals(EVIDENCE.lastStatusCode())) {
    return new EvidenceValidator.Result(EvidenceValidator.GRADE_RECOMMEND, true, "ok", EvidenceValidator.reasonText("ok"));
   }
   String raw = c.getSharedPreferences(PREFS_EVIDENCE_BASELINE, 0).getString(KEY_BASELINE_DATA, null);
@@ -136,7 +136,7 @@ class Saver {
   }
   BatteryInfo.Snapshot b = BatteryInfo.read(c);
   int chg = (b != null && b.isChargingOrFull()) ? 1 : 0;
-  int cc = b != null ? b.chargeCounter : -1;
+  int cc = b != null && b.chargeCounterUah > 0 && b.chargeCounterUah <= Integer.MAX_VALUE ? (int)b.chargeCounterUah : -1;
   EvidenceValidator.Result res = EvidenceValidator.restoreBaselineInto(
    EVIDENCE, raw, currentBootCount(c), chg, cc,
    android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis(), EvidenceValidator.MAX_DIFF_GAP_MS);
@@ -203,7 +203,7 @@ class Saver {
     statsWallTime=nowWall;
    }
    clearPersistedBaseline(c);
-  } else if (c != null && r != null && EvidenceValidator.hasVerifiedEpoch(r)) {
+  } else if (c != null && r != null && !"window_too_short".equals(res.reasonCode) && EvidenceValidator.hasVerifiedEpoch(r)) {
    savePersistedBaseline(c, BatteryInfo.read(c), nowWall);
   }
  }
