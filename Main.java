@@ -368,7 +368,7 @@ public class Main extends Activity {
 
   SharedPreferences.Editor e = p.edit();
   if (snap.isChargingOrFull() || snap.level < 0) {
-   if (snap.isChargingOrFull()) Saver.invalidateDecisionEvidence("charging_started");
+   if (snap.isChargingOrFull()) Saver.invalidateDecisionEvidence(c, "charging_started");
    e.remove("level").remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("counter").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
@@ -379,7 +379,7 @@ public class Main extends Activity {
    && snap.chargeCounterUah > oldCounter + CHARGE_RISE_UAH;
   if (chargeDetected) {
    ShizukuBridge.invalidateBatteryStats();
-   Saver.invalidateDecisionEvidence("charge_burst");
+   Saver.invalidateDecisionEvidence(c, "charge_burst");
    saveBaseline(e, snap, now).remove("last").remove("predict").remove("predict_sigma").remove("forecast_for_start").remove("forecast_model").remove("minutes").apply();
    PerfMonitor.recordSampleSkipped();
    return;
@@ -729,6 +729,29 @@ public class Main extends Activity {
   BG_EXECUTOR.execute(()->ReportCache.cleanupExpired(cacheDir,java.lang.System.currentTimeMillis()));
   getWindow().getDecorView().setLayoutDirection(Lang.ar?View.LAYOUT_DIRECTION_RTL:View.LAYOUT_DIRECTION_LTR);
   p = prefs(this);
+  long curVerCode = AppVersion.code(this);
+  String curVerName = AppVersion.name(this);
+  long nowVerMs = java.lang.System.currentTimeMillis();
+  try {
+   long installed = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
+   if (installed > 0 && installed <= nowVerMs) nowVerMs = installed;
+  } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException ignored) {}
+  long prevVerCode = p.getLong("tracked_version_code", -1L);
+  List<VersionHistory.Boundary> vHist = VersionHistory.decode(p.getString("version_history", ""));
+  List<VersionHistory.Boundary> vNext = VersionHistory.recordIfChanged(vHist, curVerCode, curVerName, nowVerMs);
+  SharedPreferences.Editor verEd = p.edit();
+  if (prevVerCode <= 0L) {
+   verEd.putLong("tracked_version_code", curVerCode);
+  } else if (prevVerCode != curVerCode) {
+   verEd.putLong("tracked_version_code", curVerCode)
+    .putLong("app_version_changed_at", nowVerMs);
+  }
+  if (!VersionHistory.encode(vNext).equals(VersionHistory.encode(vHist))) {
+   verEd.putString("version_history", VersionHistory.encode(vNext));
+  }
+  verEd.apply();
+  final Context bootAppCtx = getApplicationContext();
+  BG_EXECUTOR.execute(() -> Saver.restoreBaselineIfNeeded(bootAppCtx));
   installDiagnostics();
   String last=getSharedPreferences("diagnostics",0).getString("failure",null);
   if(last!=null){recovery(last);return;}
@@ -854,6 +877,9 @@ public class Main extends Activity {
    try {
     if (AppController.hasPendingOwnership(appCtx) && ShizukuBridge.hasShizukuPermission(appCtx)) {
      AppController.recoverPending(appCtx);
+    }
+    if (AppController.hasActiveLease(appCtx) && ShizukuBridge.hasShizukuPermission(appCtx)) {
+     AppController.reconcileActiveLeases(appCtx);
     }
    } catch (RuntimeException ignored) {}
   });
@@ -2243,7 +2269,7 @@ public class Main extends Activity {
     }
     if (lastStats != null) prevStats = lastStats;
     lastStats = rep;
-    Saver.setCachedStats(rep);
+    Saver.setCachedStats(getApplicationContext(), rep);
     Saver.recordVerifiedBgEpochs(getApplicationContext());
     lastRawBsHeader = firstLines(res.output, 12);
     lastStatsSource = "shizuku".equals(res.source) ? Lang.pick("Direct Shizuku","Shizuku مباشر") : Lang.pick("DUMP permission","صلاحية DUMP");
@@ -2342,7 +2368,7 @@ public class Main extends Activity {
      AppController.getAppAuth(appCtx, dec.pkg, uid),
      AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
      AppController.collectRuntimeProtected(appCtx), prevBucket, prevBucket, false, dec.reason,
-     uid, Saver.evidenceEpoch(), Saver.evidenceGeneration(), Saver.evidenceGeneration()
+     uid, Saver.evidenceEpoch(), Saver.evidenceGeneration(), Saver.evidenceGeneration(), true
     );
     AppControlEngine.MutationOutcome out = AppController.applyControlled(appCtx, in, prevBucket);
     if (out.ok && out.record != null) {
@@ -2388,6 +2414,8 @@ public class Main extends Activity {
     Saver.resetEvidence();
     p.edit().putBoolean("exp_auto_advance",false).apply();
     if(ExperimentStore.loadActive(this)!=null&&!ExperimentStore.abortActive(this))msg(Lang.pick("Couldn't restore experiment; check permissions","تعذر استرجاع التجربة، راجع الأذونات"));
+    final Context appCtx = getApplicationContext();
+    BG_EXECUTOR.execute(() -> AppController.reconcileActiveLeases(appCtx));
    }
    drawAndOptimize();
   });
@@ -2399,6 +2427,10 @@ public class Main extends Activity {
    };
    new AlertDialog.Builder(this).setTitle(Lang.pick("Autopilot autonomy level","مستوى استقلالية الطيار الآلي")).setSingleChoiceItems(names, apLevel, (d, which) -> {
     p.edit().putInt("autopilot_level", which).apply();
+    if (which == AppControlEngine.LEVEL_OBSERVE) {
+     final Context appCtx = getApplicationContext();
+     BG_EXECUTOR.execute(() -> AppController.reconcileActiveLeases(appCtx));
+    }
     d.dismiss(); drawAndOptimize();
    }).show();
   });
@@ -2749,7 +2781,11 @@ public class Main extends Activity {
   if (activeAi > 0 || !eStopActive) {
    button(aiCard, eStopActive ? Lang.pick("Resume (clear Stop)","استئناف (إلغاء الإيقاف)") : Lang.pick("Stop all auto app changes","إيقاف كل تعديلات التطبيقات"), eStopActive ? BG_DARK : WHITE, eStopActive ? MINT : CORAL, BORDER, () -> {
     p.edit().putBoolean("autopilot_stop", !eStopActive).apply();
-    if (!eStopActive) Saver.resetEvidence();
+    if (!eStopActive) {
+     Saver.resetEvidence();
+     final Context appCtx = getApplicationContext();
+     BG_EXECUTOR.execute(() -> AppController.reconcileActiveLeases(appCtx));
+    }
     draw();
    });
   }
@@ -3091,8 +3127,12 @@ public class Main extends Activity {
    } else if (idrUi.screenOffAdequate) {
     bsb.append(Lang.pick("\n• Idle status: no idle warning", "\n• حالة الخمول: لا يوجد تحذير خمول"));
    } else {
-    bsb.append(Lang.pick("\n• Idle status: no warning (screen-off window < 15 min or unavailable)", "\n• حالة الخمول: لا تحذير (نافذة إغلاق الشاشة < 15 د أو غير متاحة)"));
+    bsb.append(Lang.pick("\n• Idle status: no warning (", "\n• حالة الخمول: لا تحذير ("))
+       .append(idrUi.reasonCode).append(')');
    }
+   long bsAgeMin = (lastStatsTime > 0L && nowBsUi >= lastStatsTime) ? ((nowBsUi - lastStatsTime) / 60_000L) : -1L;
+   IntervalEngine.Summary s24Bs = IntervalEngine.summarize(rows, nowBsUi - 86_400_000L);
+   bsb.append("\n\n").append(DiagnosticZipExporter.buildWindowComparisonText(bs, bsAgeMin, s24Bs));
    if(bs.totalEstMah>0) bsb.append(String.format(Locale.US,Lang.pick("\n• System est. total energy %.1f mAh","\n• تقدير النظام لإجمالي الطاقة %.1f mAh"),bs.totalEstMah));
    if (bs.screenOffDrainPerHr >= 0) bsb.append(String.format(Locale.US, Lang.pick("\n• Screen-off drain in system window: %.2f%%/hr","\n• سحب إغلاق الشاشة في فترة النظام: %.2f%%/س"), bs.screenOffDrainPerHr));
    if (bs.weakSignalPct >= 0) bsb.append(String.format(Locale.US, Lang.pick("\n• Weak signal time: %.1f%%","\n• وقت الشبكة الضعيفة: %.1f%%"), bs.weakSignalPct));
@@ -3161,7 +3201,7 @@ public class Main extends Activity {
          AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
          AppController.collectRuntimeProtected(appCtx), freshBucket, freshBucket, false,
          Lang.pick("Manual BatteryStats review","مراجعة BatteryStats يدوية"),
-         uid, previewEpoch, previewGen, previewGen
+         uid, previewEpoch, previewGen, previewGen, true
         );
         AppControlEngine.GateResult res = AppControlEngine.evaluateGate(previewIn);
         String previewText = AppControlEngine.buildPreview(previewIn, res, freshBucket);
@@ -3205,6 +3245,64 @@ public class Main extends Activity {
            });
           });
          }
+         pb.setNeutralButton(Lang.pick("Preview L3 (4h)","معاينة L3 (4 س)"), (dd, ww) -> {
+          BG_EXECUTOR.execute(() -> {
+           AppControlEngine.OwnershipRecord exOwn = AppController.loadOwnership(appCtx, targetPkg);
+           boolean ownsL2Now = exOwn != null && AppControlEngine.OWN_APPLIED.equals(exOwn.state)
+            && exOwn.level == AppControlEngine.LEVEL_RARE && exOwn.uid == uid;
+           AppControlEngine.AppAuth l3PreviewAuth = new AppControlEngine.AppAuth(
+            existingAuth.l2Authorized, existingAuth.l2BoundUid, true, uid, existingAuth.verifiedRepeatBgCount);
+           AppControlEngine.GateInput l3In = new AppControlEngine.GateInput(
+            targetPkg, AppControlEngine.LEVEL_RESTRICTED, p.getBoolean("autopilot_stop", false),
+            curSnap.isChargingOrFull(), Saver.isChargingBoundaryActive(),
+            uid, uid < 0, uid < 0, uid >= 0 ? UidResolver.KIND_APP : UidResolver.KIND_UNKNOWN, uid >= 0 ? 1 : 0,
+            verifiedStats, previewIn.appDrain, Saver.evidenceSnapshotWallMs(), java.lang.System.currentTimeMillis(), EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+            false, l3PreviewAuth,
+            AppController.getAllPolicies(appCtx), AppController.getUserAddedWhitelist(appCtx), AppController.getUserRemovedWhitelist(appCtx),
+            AppController.collectRuntimeProtected(appCtx), freshBucket, freshBucket, ownsL2Now,
+            Lang.pick("Explicit temporary L3 opt-in (4h lease)","موافقة L3 مؤقتة صريحة (مهلة 4 ساعات)"),
+            uid, previewEpoch, previewGen, previewGen, true
+           );
+           AppControlEngine.GateResult l3Res = AppControlEngine.evaluateGate(l3In);
+           String l3Text = AppControlEngine.buildPreview(l3In, l3Res, freshBucket);
+           runOnUiIfAlive(() -> {
+            AlertDialog.Builder lb = new AlertDialog.Builder(this)
+             .setTitle(Lang.pick("Preview: L3 Temporary (4h)","معاينة: L3 مؤقت (4 س)"))
+             .setMessage(l3Text)
+             .setNegativeButton(Lang.pick("Cancel","إلغاء"), null);
+            if (l3Res.allowed) {
+             lb.setPositiveButton(Lang.pick("Strong Opt-In & Apply","موافقة مشددة وتطبيق"), (d3, w3) -> {
+              BG_EXECUTOR.execute(() -> {
+               if (!AppController.setL3OptIn(appCtx, targetPkg, uid, true)) {
+                runOnUiIfAlive(() -> msg(Lang.pick("Failed to persist L3 opt-in","تعذّر حفظ موافقة L3")));
+                return;
+               }
+               AppControlEngine.MutationOutcome out3 = AppController.applyControlled(appCtx, l3In, freshBucket);
+               if (out3.ok && out3.record != null) {
+                long aNow3 = java.lang.System.currentTimeMillis();
+                store.upsertAiAction(new AdaptiveAi.ActionRecord(
+                 targetPkg, 2, out3.record.prevBucket, Math.max(0, avg24),
+                 aNow3, -1, AdaptiveAi.STATUS_ACTIVE, 0,
+                 Lang.pick("Temporary L3 opt-in (4h bounded lease)","تقييد L3 مؤقت (مهلة 4 س)")
+                ));
+                String ek3 = FeedbackEngine.buildEventKey(targetPkg, out3.record.uid, aNow3, FeedbackEngine.ACTION_APPLY, out3.record.targetBucket);
+                store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+                 ek3, aNow3, targetPkg, out3.record.uid, FeedbackEngine.ACTION_APPLY,
+                 out3.record.prevBucket, out3.record.targetBucket,
+                 Lang.pick("Temporary L3 opt-in (4h)","موافقة L3 مؤقتة (4 س)"), "high",
+                 Lang.pick("Auto-restores after 4h if unchanged","استرجاع تلقائي بعد 4 س إن لم يُعدَّل"),
+                 Lang.pick("Applied and verified fresh","تم التطبيق والتحقق المباشر"),
+                 FeedbackEngine.OUTCOME_PENDING, FeedbackEngine.RB_NONE, "", true
+                ));
+               }
+               runOnUiIfAlive(() -> { msg(out3.message); draw(); });
+              });
+             });
+            }
+            lb.show();
+           });
+          });
+         });
          pb.show();
         });
        });
@@ -3212,6 +3310,10 @@ public class Main extends Activity {
      }
      db.setNegativeButton(prot ? Lang.pick("Remove protection","إزالة الحماية") : Lang.pick("Add to protection","إضافة للحماية"), (d, i) -> {
       AppController.setUserProtected(this, targetPkg, !prot);
+      if (!prot) {
+       final Context appCtx = getApplicationContext();
+       BG_EXECUTOR.execute(() -> AppController.reconcileActiveLeases(appCtx));
+      }
       msg(prot ? Lang.pick("Protection removed","تمت إزالة الحماية") : Lang.pick("App added to Smart Whitelist","تمت إضافة التطبيق إلى Smart Whitelist"));
       draw();
      });
@@ -3332,6 +3434,10 @@ public class Main extends Activity {
   ivb.append(Lang.pick("\n• Rolling windows: 7d=","\n• النوافذ المتدحرجة: 7ي=")).append(w7.avgRate >= 0 ? fmt(w7.avgRate) : "—")
      .append(Lang.pick(" | 14d="," | 14ي=")).append(w14.avgRate >= 0 ? fmt(w14.avgRate) : "—")
      .append(Lang.pick(" | 30d="," | 30ي=")).append(w30.avgRate >= 0 ? fmt(w30.avgRate) : "—");
+  List<VersionHistory.Boundary> vBoundsUi = VersionHistory.decode(p.getString("version_history", ""));
+  VersionHistory.ComparisonReport vRepUi = VersionHistory.compareByVersion(rows, vBoundsUi);
+  ivb.append(Lang.pick("\n• By app build (boundaries excluded):\n", "\n• حسب إصدار التطبيق (مع استبعاد فترات العبور):\n"))
+     .append(VersionHistory.summaryText(vRepUi));
   if (prevStats != null && bs != null) {
    BatteryStatsParser.DiffResult df = BatteryStatsParser.diff(prevStats, bs);
    ivb.append(df.resetDetected ? Lang.pick("\n• BatteryStats diff: counter reset detected","\n• فرق BatteryStats: تم رصد إعادة تعيين للعداد")
@@ -3366,6 +3472,45 @@ public class Main extends Activity {
    svb.append("\n");
   }
   svb.append(savRep.disclaimer);
+  double selfMahUi = (bs != null && bs.pulseKSelfMah >= 0.0) ? bs.pulseKSelfMah : -1.0;
+  Saver.MatchedImpactBundle impBundle = Saver.buildMatchedImpactBundle(this, rows, nowAn, selfMahUi);
+  SavingsCalculator.ActionImpactReport aiImp35 = impBundle.aiImpact;
+  SavingsCalculator.ActionImpactReport tipsImp35 = impBundle.tipsImpact;
+  svb.append(String.format(Locale.US,
+   Lang.pick("\n\nMatched AI action impact (3.5E, persisted actions=%d, kept=%d, rolledBack=%d): %s • %s",
+             "\n\nأثر إجراءات الذكاء المتطابق (3.5E، محفوظ=%d، مثبّت=%d، متراجع=%d): %s • %s"),
+   impBundle.aiActionCount, impBundle.aiKeptCount, impBundle.aiRolledBackCount,
+   aiImp35.outcome, aiImp35.confidenceLabel));
+  if (!SavingsCalculator.IMPACT_INSUFFICIENT.equals(aiImp35.outcome)) {
+   svb.append(String.format(Locale.US,
+    Lang.pick("\n• AI change: %+.2f %s (before %.2f / %dm, after %.2f / %dm) | %s",
+              "\n• تغيّر الذكاء: %+.2f %s (قبل %.2f / %dد، بعد %.2f / %dد) | %s"),
+    -aiImp35.deltaPctHr, aiImp35.unit, aiImp35.beforePctHr, aiImp35.beforeMin, aiImp35.afterPctHr, aiImp35.afterMin, aiImp35.stratumSummary));
+  } else {
+   svb.append("\n• ").append(aiImp35.stratumSummary);
+  }
+  svb.append(String.format(Locale.US,
+   Lang.pick("\n• Manual tips baseline (separate): %s • %s",
+             "\n• خط أساس النصائح اليدوية (منفصل): %s • %s"),
+   tipsImp35.outcome, tipsImp35.confidenceLabel));
+  if (!SavingsCalculator.IMPACT_INSUFFICIENT.equals(tipsImp35.outcome)) {
+   svb.append(String.format(Locale.US,
+    Lang.pick("\n• Tips change: %+.2f %s (before %.2f / %dm, after %.2f / %dm) | %s",
+              "\n• تغيّر النصائح: %+.2f %s (قبل %.2f / %dد، بعد %.2f / %dد) | %s"),
+    -tipsImp35.deltaPctHr, tipsImp35.unit, tipsImp35.beforePctHr, tipsImp35.beforeMin, tipsImp35.afterPctHr, tipsImp35.afterMin, tipsImp35.stratumSummary));
+  }
+  svb.append(String.format(Locale.US,
+   Lang.pick("\n• Excluded (AI/tips): dup %d/%d • overlap %d/%d • boundary %d/%d • other-int %d/%d • future %d/%d • confounded %d/%d",
+             "\n• المستبعد (ذكاء/نصائح): مكرر %d/%d • متداخل %d/%d • حدودي %d/%d • تدخّل آخر %d/%d • مستقبلي %d/%d • مشوّش %d/%d"),
+   aiImp35.rejectedDuplicateCount, tipsImp35.rejectedDuplicateCount,
+   aiImp35.rejectedOverlapCount, tipsImp35.rejectedOverlapCount,
+   aiImp35.rejectedBoundaryCount, tipsImp35.rejectedBoundaryCount,
+   aiImp35.rejectedOtherInterventionCount, tipsImp35.rejectedOtherInterventionCount,
+   aiImp35.rejectedFutureCount, tipsImp35.rejectedFutureCount,
+   aiImp35.rejectedConfoundedCount, tipsImp35.rejectedConfoundedCount));
+  svb.append(Lang.pick("\n• Plus Ultra self-drain: ", "\n• استهلاك Plus Ultra نفسه: "))
+     .append(selfMahUi >= 0.0 ? String.format(Locale.US, "%.1f mAh", selfMahUi) : Lang.pick("unavailable", "غير متاح"));
+  svb.append("\n• ").append(aiImp35.disclaimer);
   TextView savTv = text(svb.toString(), 12, WHITE, false, Gravity.START);
   savTv.setPadding(0, dp(5), 0, 0);
   savCard.addView(savTv);
@@ -3521,6 +3666,21 @@ public class Main extends Activity {
     anb.append(Lang.pick("\n• Repeated alert suppressed by 6h cooldown.", "\n• تم كتم التكرار لفترة تهدئة 6 ساعات."));
    }
    anb.append("\n• ").append(anRes.uncertaintyNote);
+   DrainAnomalyEngine.CorrelatedEvidenceInput evIn35 = Saver.buildDrainEvidenceInput(
+    this, anNow, android.os.SystemClock.elapsedRealtime());
+   DrainAnomalyEngine.RepeatedDrainFinding rep35 = DrainAnomalyEngine.detectRepeatedScreenOffDrain(rows, anNow, evIn35);
+   anb.append("\n\n").append(Lang.pick("Repeated idle check (3.5A): ", "فحص الخمول المتكرر (3.5A): "))
+      .append(rep35.message);
+   if (!rep35.versionBoundaryNote.isEmpty()) anb.append("\n• ").append(rep35.versionBoundaryNote);
+   if (rep35.correlationAvailable && !rep35.correlatedSignals.isEmpty()) {
+    anb.append(Lang.pick("\n• Verified signals: ", "\n• إشارات موثّقة: ")).append(String.join(", ", rep35.correlatedSignals));
+    if (rep35.excludedUnsafeCount > 0) {
+     anb.append(Lang.pick(" (excluded unsafe/protected: ", " (تم استبعاد غير آمن/محمي: ")).append(rep35.excludedUnsafeCount).append(")");
+    }
+   } else if (!rep35.correlationReason.isEmpty()) {
+    anb.append(Lang.pick("\n• Correlation unavailable: ", "\n• الارتباط غير متاح: ")).append(rep35.correlationReason);
+   }
+   anb.append("\n• ").append(rep35.uncertaintyNote);
    TextView anTv = text(anb.toString(), 11, WHITE, false, Gravity.START);
    anTv.setPadding(0, dp(4), 0, 0);
    anCard.addView(anTv);
@@ -3541,13 +3701,37 @@ public class Main extends Activity {
    rows.size(), mlSt, cm, dashAn, dashActions, dashHistory, dashProt, dashOwned, dashStop, dashShz
   );
   ForecastEngine.OutcomeCounts fbOut = ForecastEngine.summarizeOutcomes(dashHistory);
+  FeedbackEngine.DecisionCounts fbDec = FeedbackEngine.summarizeDecisions(dashHistory);
   fbSummary += String.format(Locale.US,
    Lang.pick("\n• Action outcomes (recent log): applied %d • kept %d • rolled back %d • unknown %d • undo %d (no battery-savings claim without device validation)",
              "\n• نتائج الإجراءات (السجل الأخير): مطبّق %d • مثبّت %d • متراجع %d • غير معروف %d • تراجع يدوي %d (لا يوجد ادعاء توفير بدون اختبار جهاز)"),
    fbOut.applied, fbOut.kept, fbOut.rolledBack, fbOut.unknown, fbOut.undo);
+  fbSummary += String.format(Locale.US,
+   Lang.pick("\n• Decision log counts: skipped %d • failed %d • non-intervention %d",
+             "\n• إحصاء القرارات: متخطّى %d • فشل %d • بدون تدخّل %d"),
+   fbDec.actionCounts.get("skipped"), fbDec.actionCounts.get("failed"), fbDec.actionCounts.get("nonIntervention"));
+  fbSummary += Lang.pick("\n\nRecent local app decisions:\n", "\n\nأحدث قرارات التطبيقات المحلية:\n")
+   + FeedbackEngine.formatRecentDecisions(dashHistory, 8);
+  String leaseTxt = AppController.activeLeaseSummary(this, java.lang.System.currentTimeMillis());
+  if (!leaseTxt.isEmpty()) {
+   fbSummary += Lang.pick("\n\nBounded temporary leases (3.5B):\n", "\n\nالقيود المؤقتة المحددة (3.5B):\n") + leaseTxt;
+  }
   TextView fbTv = text(fbSummary, 11, WHITE, false, Gravity.START);
   fbTv.setPadding(0, dp(5), 0, dp(8));
   fbCard.addView(fbTv);
+  if (dashOwned > 0) {
+   button(fbCard, Lang.pick("Disable & restore owned (", "تعطيل واسترجاع المملوك (") + dashOwned + ")", WHITE, CORAL, BORDER, () -> {
+    final Context appCtx = getApplicationContext();
+    BG_EXECUTOR.execute(() -> {
+     AppControlEngine.RecoveryReport rep = AppController.disableAndRestoreOwned(appCtx);
+     String note = String.format(Locale.US,
+      Lang.pick("Restored: %d • Deferred (no perm): %d • Conflicts: %d • UID mismatch: %d",
+                "مُسترجَع: %d • مؤجّل (بدون إذن): %d • تعارض يدوي: %d • تغيّر UID: %d"),
+      rep.restored, rep.deferred, rep.manualConflicts, rep.identityMismatches);
+     runOnUiIfAlive(() -> { msg(note); draw(); });
+    });
+   });
+  }
   AdaptiveAi.ActionRecord firstActive = null;
   for (AdaptiveAi.ActionRecord ar : dashActions.values()) {
    if (ar != null && AdaptiveAi.STATUS_ACTIVE.equals(ar.status)) { firstActive = ar; break; }

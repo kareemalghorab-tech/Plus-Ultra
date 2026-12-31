@@ -29,6 +29,7 @@ final class AppControlEngine {
  static final int LEVEL_RESTRICTED = 3;
 
  static final int MIN_L3_VERIFIED_REPEATS = 2;
+ static final int MIN_AUTO_VERIFIED_REPEATS = 2;
 
  static final String OWN_PENDING_WRITE = "pending_write";
  static final String OWN_APPLIED = "applied";
@@ -36,6 +37,51 @@ final class AppControlEngine {
  static final String OWN_ROLLBACK_FAILED = "rollback_failed";
  static final String OWN_MANUAL_CONFLICT = "manual_conflict";
  static final String OWN_IDENTITY_MISMATCH = "identity_mismatch";
+
+ static final long DEFAULT_L2_LEASE_MS = 12L * 3_600_000L; // 12h bounded L2 Rare lease
+ static final long MAX_L2_LEASE_MS = 24L * 3_600_000L;     // 24h hard cap for L2
+ static final long DEFAULT_L3_LEASE_MS = 4L * 3_600_000L;  // 4h bounded L3 Restricted lease
+ static final long MAX_L3_LEASE_MS = 6L * 3_600_000L;      // 6h hard cap for L3
+ static final long RECENT_APP_WINDOW_MS = 30L * 60_000L;   // 30m recent-app protection window
+
+ static long defaultLeaseDurationMs(int controlLevel) {
+  if (controlLevel == LEVEL_RESTRICTED) return DEFAULT_L3_LEASE_MS;
+  if (controlLevel == LEVEL_RARE) return DEFAULT_L2_LEASE_MS;
+  return 0L;
+ }
+
+ static long maxLeaseDurationMs(int controlLevel) {
+  if (controlLevel == LEVEL_RESTRICTED) return MAX_L3_LEASE_MS;
+  if (controlLevel == LEVEL_RARE) return MAX_L2_LEASE_MS;
+  return 0L;
+ }
+
+ static long computeLeaseExpiry(long nowMs, int controlLevel) {
+  long dur = defaultLeaseDurationMs(controlLevel);
+  return (nowMs > 0L && dur > 0L) ? nowMs + dur : 0L;
+ }
+
+ static long clampLeaseExpiry(long nowMs, int controlLevel, long requestedExpiryMs) {
+  long maxDur = maxLeaseDurationMs(controlLevel);
+  if (nowMs <= 0L || maxDur <= 0L) return 0L;
+  long minExp = nowMs + 60_000L;
+  long maxExp = nowMs + maxDur;
+  if (requestedExpiryMs <= 0L) return computeLeaseExpiry(nowMs, controlLevel);
+  if (requestedExpiryMs < minExp) return minExp;
+  return Math.min(requestedExpiryMs, maxExp);
+ }
+
+ static boolean isLeaseExpired(OwnershipRecord rec, long nowMs) {
+  return rec != null && rec.leaseExpiresAtMs > 0L && nowMs > 0L && nowMs >= rec.leaseExpiresAtMs;
+ }
+
+ /** Returns remaining whole minutes (rounded up), 0 if expired, or -1 if legacy record has no lease. */
+ static long leaseRemainingMin(OwnershipRecord rec, long nowMs) {
+  if (rec == null || rec.leaseExpiresAtMs <= 0L || nowMs <= 0L) return -1L;
+  long rem = rec.leaseExpiresAtMs - nowMs;
+  if (rem <= 0L) return 0L;
+  return (rem + 59_999L) / 60_000L;
+ }
 
  static final Set<String> REVERSIBLE_SOURCE_BUCKETS = Collections.unmodifiableSet(
   new HashSet<>(Arrays.asList("active", "working_set", "frequent"))
@@ -159,12 +205,39 @@ final class AppControlEngine {
   final Set<String> deviceAdmins;
   final String defaultDialer;
   final String defaultSms;
+  final Set<String> recentApps;
+  final boolean recentUsageAvailable;
+  final boolean audioStateKnown;
+  final boolean navigationGuardActive;
 
   RuntimeProtected(boolean inActiveCall, boolean mediaPlaybackActive, String activeForegroundPkg,
                    Set<String> activeCalls, Set<String> activeMedia, Set<String> activeNavigation,
                    Set<String> accessibilityServices, Set<String> vpnApps,
                    String defaultIme, String defaultLauncher, Set<String> deviceAdmins,
                    String defaultDialer, String defaultSms) {
+   this(inActiveCall, mediaPlaybackActive, activeForegroundPkg,
+    activeCalls, activeMedia, activeNavigation, accessibilityServices, vpnApps,
+    defaultIme, defaultLauncher, deviceAdmins, defaultDialer, defaultSms, null,
+    true, true, false);
+  }
+
+  RuntimeProtected(boolean inActiveCall, boolean mediaPlaybackActive, String activeForegroundPkg,
+                   Set<String> activeCalls, Set<String> activeMedia, Set<String> activeNavigation,
+                   Set<String> accessibilityServices, Set<String> vpnApps,
+                   String defaultIme, String defaultLauncher, Set<String> deviceAdmins,
+                   String defaultDialer, String defaultSms, Set<String> recentApps) {
+   this(inActiveCall, mediaPlaybackActive, activeForegroundPkg,
+    activeCalls, activeMedia, activeNavigation, accessibilityServices, vpnApps,
+    defaultIme, defaultLauncher, deviceAdmins, defaultDialer, defaultSms, recentApps,
+    true, true, false);
+  }
+
+  RuntimeProtected(boolean inActiveCall, boolean mediaPlaybackActive, String activeForegroundPkg,
+                   Set<String> activeCalls, Set<String> activeMedia, Set<String> activeNavigation,
+                   Set<String> accessibilityServices, Set<String> vpnApps,
+                   String defaultIme, String defaultLauncher, Set<String> deviceAdmins,
+                   String defaultDialer, String defaultSms, Set<String> recentApps,
+                   boolean recentUsageAvailable, boolean audioStateKnown, boolean navigationGuardActive) {
    this.inActiveCall = inActiveCall;
    this.mediaPlaybackActive = mediaPlaybackActive;
    this.activeForegroundPkg = safeStr(activeForegroundPkg);
@@ -178,10 +251,22 @@ final class AppControlEngine {
    this.deviceAdmins = safeSet(deviceAdmins);
    this.defaultDialer = safeStr(defaultDialer);
    this.defaultSms = safeStr(defaultSms);
+   this.recentApps = safeSet(recentApps);
+   this.recentUsageAvailable = recentUsageAvailable;
+   this.audioStateKnown = audioStateKnown;
+   this.navigationGuardActive = navigationGuardActive;
   }
 
+  /** Backward-compatible synthetic clear runtime for legacy pure-Java fixtures (never used in production). */
   static RuntimeProtected empty() {
-   return new RuntimeProtected(false, false, "", null, null, null, null, null, "", "", null, "", "");
+   return new RuntimeProtected(false, false, "", null, null, null, null, null, "", "", null, "", "", null,
+    true, true, false);
+  }
+
+  /** Fail-closed runtime state returned when Context or platform signals are unavailable. */
+  static RuntimeProtected unknown() {
+   return new RuntimeProtected(false, false, "", null, null, null, null, null, "", "", null, "", "", null,
+    false, false, false);
   }
 
   private static String safeStr(String s) { return s == null ? "" : s; }
@@ -310,6 +395,9 @@ final class AppControlEngine {
    if (pkg.equals(rt.activeForegroundPkg)) {
     return new ProtectionResult(true, "active_foreground", Lang.pick("App is currently in foreground.", "التطبيق نشط حاليًا في الواجهة."));
    }
+   if (rt.recentApps.contains(pkg)) {
+    return new ProtectionResult(true, "recent_app", Lang.pick("App was used recently — protected.", "تم استخدام التطبيق مؤخرًا — محمي."));
+   }
    if (rt.activeCalls.contains(pkg) || pkg.equals(rt.defaultDialer)) {
     return new ProtectionResult(true, "active_or_default_call", Lang.pick("Calling / dialer app protected.", "تطبيق المكالمات محمي."));
    }
@@ -395,6 +483,7 @@ final class AppControlEngine {
   final String expectedEpoch;       // non-empty when captured at preview/plan time
   final long expectedEvidenceGen;   // >0 when captured at preview/plan time
   final long actualEvidenceGen;     // >0 when supplied at apply time
+  final boolean requireRepeatedEvidence; // true for all production automated L2/L3 changes
 
   GateInput(String pkg, int requestedLevel, boolean emergencyStop, boolean charging, boolean chargingBoundary,
             int currentUid, boolean sharedUid, boolean isSystemUid, int uidKind, int uidPackageCount,
@@ -408,7 +497,7 @@ final class AppControlEngine {
     currentUid, sharedUid, isSystemUid, uidKind, uidPackageCount, stats, appDrain,
     snapshotWallMs, nowWallMs, maxEvidenceAgeMs, repeatReviewFlag, auth,
     userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, liveBucket,
-    ownsExistingL2, reasonSummary, -1, "", 0L, 0L);
+    ownsExistingL2, reasonSummary, -1, "", 0L, 0L, false);
   }
 
   GateInput(String pkg, int requestedLevel, boolean emergencyStop, boolean charging, boolean chargingBoundary,
@@ -420,6 +509,23 @@ final class AppControlEngine {
             RuntimeProtected runtime, String expectedBucket, String liveBucket,
             boolean ownsExistingL2, String reasonSummary,
             int expectedUid, String expectedEpoch, long expectedEvidenceGen, long actualEvidenceGen) {
+   this(pkg, requestedLevel, emergencyStop, charging, chargingBoundary,
+    currentUid, sharedUid, isSystemUid, uidKind, uidPackageCount, stats, appDrain,
+    snapshotWallMs, nowWallMs, maxEvidenceAgeMs, repeatReviewFlag, auth,
+    userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, liveBucket,
+    ownsExistingL2, reasonSummary, expectedUid, expectedEpoch, expectedEvidenceGen, actualEvidenceGen, false);
+  }
+
+  GateInput(String pkg, int requestedLevel, boolean emergencyStop, boolean charging, boolean chargingBoundary,
+            int currentUid, boolean sharedUid, boolean isSystemUid, int uidKind, int uidPackageCount,
+            BatteryStatsParser.Report stats, BatteryStatsParser.AppDrain appDrain,
+            long snapshotWallMs, long nowWallMs, long maxEvidenceAgeMs,
+            boolean repeatReviewFlag, AppAuth auth,
+            Map<String, String> userPolicies, Set<String> wlAdded, Set<String> wlRemoved,
+            RuntimeProtected runtime, String expectedBucket, String liveBucket,
+            boolean ownsExistingL2, String reasonSummary,
+            int expectedUid, String expectedEpoch, long expectedEvidenceGen, long actualEvidenceGen,
+            boolean requireRepeatedEvidence) {
    this.pkg = pkg;
    this.requestedLevel = requestedLevel;
    this.emergencyStop = emergencyStop;
@@ -440,7 +546,7 @@ final class AppControlEngine {
    this.userPolicies = userPolicies;
    this.wlAdded = wlAdded;
    this.wlRemoved = wlRemoved;
-   this.runtime = runtime == null ? RuntimeProtected.empty() : runtime;
+   this.runtime = runtime == null ? RuntimeProtected.unknown() : runtime;
    this.expectedBucket = expectedBucket;
    this.liveBucket = liveBucket;
    this.ownsExistingL2 = ownsExistingL2;
@@ -449,6 +555,7 @@ final class AppControlEngine {
    this.expectedEpoch = expectedEpoch == null ? "" : expectedEpoch;
    this.expectedEvidenceGen = expectedEvidenceGen;
    this.actualEvidenceGen = actualEvidenceGen;
+   this.requireRepeatedEvidence = requireRepeatedEvidence;
   }
 
   GateInput withLiveBucket(String freshBucket) {
@@ -456,7 +563,7 @@ final class AppControlEngine {
     currentUid, sharedUid, isSystemUid, uidKind, uidPackageCount, stats, appDrain,
     snapshotWallMs, nowWallMs, maxEvidenceAgeMs, repeatReviewFlag, auth,
     userPolicies, wlAdded, wlRemoved, runtime, expectedBucket, freshBucket, ownsExistingL2, reasonSummary,
-    expectedUid, expectedEpoch, expectedEvidenceGen, actualEvidenceGen);
+    expectedUid, expectedEpoch, expectedEvidenceGen, actualEvidenceGen, requireRepeatedEvidence);
   }
  }
 
@@ -488,6 +595,39 @@ final class AppControlEngine {
   boolean radio = BatteryStatsParser.isMetricUsable(a.radioState) && a.mobileRadioMs >= 5 * 60_000L;
   boolean bgEnergy = BatteryStatsParser.isMetricUsable(a.bgEnergyState) && a.bgMah > 0.0;
   return wl || alarm || job || radio || bgEnergy || repeatReviewFlag;
+ }
+
+ /**
+  * Fail-closed global runtime evidence check for L2/L3 mutations only.
+  * Never called by undo/restore/rollback/recovery.
+  */
+ static GateResult evaluateRuntimeValidity(RuntimeProtected rt, int requestedLevel) {
+  if (rt == null) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "runtime_evidence_missing",
+    Lang.pick("Runtime safety state unavailable — blocking restriction.", "حالة الأمان الفوري غير متاحة — تم منع التقييد."));
+  }
+  if (!rt.recentUsageAvailable) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "recent_usage_unavailable",
+    Lang.pick("Recent-use visibility unavailable (Usage Access missing, empty, or failed) — blocking restriction.",
+              "رؤية التطبيقات المستخدمة مؤخرًا غير متاحة (إذن الاستخدام مفقود أو فارغ أو فشل) — تم منع التقييد."));
+  }
+  if (!rt.audioStateKnown) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "audio_state_unknown",
+    Lang.pick("Audio/call state unknown — blocking restriction safely.", "حالة الصوت/المكالمات غير معروفة — تم منع التقييد بأمان."));
+  }
+  if (rt.inActiveCall) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "active_call",
+    Lang.pick("Active call detected — pausing app restrictions.", "تم رصد مكالمة نشطة — تم إيقاف تقييد التطبيقات مؤقتًا."));
+  }
+  if (rt.mediaPlaybackActive) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "active_media",
+    Lang.pick("Active media playback detected — pausing app restrictions.", "تم رصد تشغيل وسائط نشط — تم إيقاف تقييد التطبيقات مؤقتًا."));
+  }
+  if (rt.navigationGuardActive) {
+   return deny(requestedLevel, LEVEL_RECOMMEND, "navigation_guard_active",
+    Lang.pick("Navigation guard is active — pausing app restrictions.", "حارس الملاحة نشط — تم إيقاف تقييد التطبيقات مؤقتًا."));
+  }
+  return null;
  }
 
  /** Fail-closed policy, identity, evidence, authorization, and live-bucket gate. */
@@ -581,6 +721,11 @@ final class AppControlEngine {
    return deny(in.requestedLevel, LEVEL_RECOMMEND, "missing_bg_evidence",
     Lang.pick("No verified per-UID background evidence (cumulative mAh alone is insufficient).", "لا توجد أدلة استنزاف خلفية موثّقة لكل UID (mAh التراكمي وحده لا يكفي)."));
   }
+  // Global runtime evidence validity (denies L2/L3 when uncertain or active call/media/nav guard).
+  GateResult rtErr = evaluateRuntimeValidity(in.runtime, in.requestedLevel);
+  if (rtErr != null) {
+   return rtErr;
+  }
 
   // Authorization checks (strict positive UID binding — never accept unbound <= 0 auth).
   if (in.requestedLevel == LEVEL_RARE) {
@@ -591,6 +736,13 @@ final class AppControlEngine {
    if (in.auth.l2BoundUid <= 0 || in.auth.l2BoundUid != in.currentUid) {
     return deny(LEVEL_RARE, LEVEL_RECOMMEND, "identity_changed",
      Lang.pick("App UID missing or changed since authorization — re-authorize required.", "UID الخاص بالتطبيق مفقود أو تغيّر بعد التفويض — يلزم إعادة التفويض."));
+   }
+   if (in.requireRepeatedEvidence && in.auth.verifiedRepeatBgCount < MIN_AUTO_VERIFIED_REPEATS) {
+    return deny(LEVEL_RARE, LEVEL_RECOMMEND, "insufficient_repeated_evidence",
+     String.format(Locale.US,
+      Lang.pick("Automated changes require ≥%d verified repeat background-drain windows (got %d).",
+                "تتطلب التعديلات الآلية ≥%d فترات استنزاف خلفية موثّقة ومتكررة (المتاح %d)."),
+      MIN_AUTO_VERIFIED_REPEATS, in.auth.verifiedRepeatBgCount));
    }
   } else {
    // L3 requires separate strong opt-in AND repeated verified per-UID background evidence!
@@ -650,10 +802,16 @@ final class AppControlEngine {
   final int level;           // LEVEL_RARE (2) or LEVEL_RESTRICTED (3)
   final String state;        // OWN_*
   final long updatedAt;
+  final long leaseExpiresAtMs; // >0 for bounded leases; 0 for legacy records without expiry
   final String reason;
 
   OwnershipRecord(String pkg, int uid, String prevBucket, String targetBucket,
                   int level, String state, long updatedAt, String reason) {
+   this(pkg, uid, prevBucket, targetBucket, level, state, updatedAt, 0L, reason);
+  }
+
+  OwnershipRecord(String pkg, int uid, String prevBucket, String targetBucket,
+                  int level, String state, long updatedAt, long leaseExpiresAtMs, String reason) {
    this.pkg = pkg == null ? "" : pkg;
    this.uid = uid;
    this.prevBucket = prevBucket == null ? "" : prevBucket;
@@ -661,20 +819,40 @@ final class AppControlEngine {
    this.level = level;
    this.state = state == null ? "" : state;
    this.updatedAt = updatedAt;
+   this.leaseExpiresAtMs = Math.max(0L, leaseExpiresAtMs);
    this.reason = reason == null ? "" : reason;
   }
 
   OwnershipRecord withState(String newState, long ts) {
-   return new OwnershipRecord(pkg, uid, prevBucket, targetBucket, level, newState, ts, reason);
+   return new OwnershipRecord(pkg, uid, prevBucket, targetBucket, level, newState, ts, leaseExpiresAtMs, reason);
+  }
+
+  OwnershipRecord withLease(String newState, long ts, long newLeaseExpiresAtMs) {
+   return new OwnershipRecord(pkg, uid, prevBucket, targetBucket, level, newState, ts, newLeaseExpiresAtMs, reason);
   }
 
   String encode() {
    String cleanReason = reason.replace('|', '/').replace('\n', ' ').replace('\r', ' ');
-   return pkg + "|" + uid + "|" + prevBucket + "|" + targetBucket + "|" + level + "|" + state + "|" + updatedAt + "|" + cleanReason;
+   return "v2|" + pkg + "|" + uid + "|" + prevBucket + "|" + targetBucket + "|" + level + "|"
+    + state + "|" + updatedAt + "|" + leaseExpiresAtMs + "|" + cleanReason;
   }
 
   static OwnershipRecord decode(String raw) {
    if (raw == null || raw.isEmpty()) return null;
+   if (raw.startsWith("v2|")) {
+    String[] p = raw.split("\\|", 10);
+    if (p.length < 9 || !isSafePackageName(p[1])) return null;
+    try {
+     int uid = Integer.parseInt(p[2]);
+     int lvl = Integer.parseInt(p[5]);
+     long ts = Long.parseLong(p[7]);
+     long leaseExp = Long.parseLong(p[8]);
+     String reason = p.length >= 10 ? p[9] : "";
+     return new OwnershipRecord(p[1], uid, p[3], p[4], lvl, p[6], ts, leaseExp, reason);
+    } catch (NumberFormatException ignored) {
+     return null;
+    }
+   }
    String[] p = raw.split("\\|", 8);
    if (p.length < 7 || !isSafePackageName(p[0])) return null;
    try {
@@ -682,7 +860,7 @@ final class AppControlEngine {
     int lvl = Integer.parseInt(p[4]);
     long ts = Long.parseLong(p[6]);
     String reason = p.length >= 8 ? p[7] : "";
-    return new OwnershipRecord(p[0], uid, p[2], p[3], lvl, p[5], ts, reason);
+    return new OwnershipRecord(p[0], uid, p[2], p[3], lvl, p[5], ts, 0L, reason);
    } catch (NumberFormatException ignored) {
     return null;
    }
@@ -742,6 +920,24 @@ final class AppControlEngine {
   GateResult recheckGate(GateInput input, String liveFreshBucket);
   void onRecoveredApplied(OwnershipRecord rec);
   void onLog(String action, boolean ok, String detail);
+ }
+
+ /** Policy callback evaluated during active-lease reconciliation (expiry, disable, protection, auth). */
+ interface LeasePolicy {
+  boolean isAutoControlDisabled();
+  boolean isPermissionAvailable();
+  String restoreReasonIfInvalid(OwnershipRecord rec, long nowMs);
+  void onLeaseRestored(OwnershipRecord rec, String reason, long nowMs);
+ }
+
+ static boolean hasActiveOrPending(List<OwnershipRecord> all) {
+  if (all == null || all.isEmpty()) return false;
+  for (OwnershipRecord r : all) {
+   if (r == null) continue;
+   if (OWN_APPLIED.equals(r.state) || OWN_PENDING_WRITE.equals(r.state)
+       || OWN_PENDING_ROLLBACK.equals(r.state) || OWN_ROLLBACK_FAILED.equals(r.state)) return true;
+  }
+  return false;
  }
 
  /**
@@ -808,7 +1004,8 @@ final class AppControlEngine {
      input.repeatReviewFlag, input.auth, input.userPolicies, input.wlAdded, input.wlRemoved,
      input.runtime, effectiveExpected, liveBefore, ownsL2, input.reasonSummary,
      input.expectedUid > 0 ? input.expectedUid : input.currentUid,
-     input.expectedEpoch, input.expectedEvidenceGen, input.actualEvidenceGen
+     input.expectedEpoch, input.expectedEvidenceGen, input.actualEvidenceGen,
+     input.requireRepeatedEvidence
     );
     GateResult gate = backend.recheckGate(recheckIn, liveBefore);
     if (gate == null || !gate.allowed || gate.targetBucket.isEmpty()) {
@@ -826,9 +1023,10 @@ final class AppControlEngine {
     }
 
     long now = backend.nowMs();
+    long leaseExp = computeLeaseExpiry(now, input.requestedLevel);
     OwnershipRecord pending = new OwnershipRecord(
      input.pkg, liveUid, truePrev, gate.targetBucket,
-     input.requestedLevel, OWN_PENDING_WRITE, now, input.reasonSummary
+     input.requestedLevel, OWN_PENDING_WRITE, now, leaseExp, input.reasonSummary
     );
     // CRITICAL: persist ownership synchronously BEFORE any system mutation!
     if (!backend.persistOwnership(pending)) {
@@ -1019,6 +1217,53 @@ final class AppControlEngine {
     return new RecoveryReport(promoted, cleaned, restored, conflicts, mismatches, deferred);
    }
   }
+
+  /**
+   * Reconciles active OWN_APPLIED leases: restores ONLY owned unchanged apps when
+   * auto-control is disabled / Emergency Stop is active, the bounded lease expired,
+   * the app became protected/recent/active, or explicit authorization was revoked.
+   * Defers safely (keeping ownership) if permission is gone; never overwrites manual
+   * bucket edits or mismatched UIDs.
+   */
+  RecoveryReport reconcileLeases(LeasePolicy policy) {
+   synchronized (lock) {
+    int restored = 0, conflicts = 0, mismatches = 0, deferred = 0;
+    List<OwnershipRecord> all = backend.loadAllOwnership();
+    if (all == null || all.isEmpty()) return new RecoveryReport(0, 0, 0, 0, 0, 0);
+    long now = backend.nowMs();
+    for (OwnershipRecord rec : all) {
+     if (rec == null || !isSafePackageName(rec.pkg)) continue;
+     if (!OWN_APPLIED.equals(rec.state)) continue;
+     if (policy == null || !policy.isPermissionAvailable()) {
+      backend.onLog("lease_defer " + rec.pkg, false, "permission_missing");
+      deferred++;
+      continue;
+     }
+     String trigger = "";
+     if (policy.isAutoControlDisabled()) {
+      trigger = "disabled_or_stop";
+     } else if (isLeaseExpired(rec, now)) {
+      trigger = "lease_expired";
+     } else {
+      String invalid = policy.restoreReasonIfInvalid(rec, now);
+      if (invalid != null && !invalid.isEmpty()) trigger = invalid;
+     }
+     if (trigger.isEmpty()) continue;
+     MutationOutcome rb = rollback(rec.pkg, trigger);
+     if (rb.ok) {
+      restored++;
+      policy.onLeaseRestored(rec, trigger, now);
+     } else if ("manual_conflict".equals(rb.code)) {
+      conflicts++;
+     } else if ("identity_mismatch".equals(rb.code)) {
+      mismatches++;
+     } else {
+      deferred++;
+     }
+    }
+    return new RecoveryReport(0, 0, restored, conflicts, mismatches, deferred);
+   }
+  }
  }
 
  static String buildPreview(GateInput in, GateResult res, String liveBucket) {
@@ -1027,6 +1272,11 @@ final class AppControlEngine {
   sb.append(in.pkg);
   if (in.currentUid > 0) sb.append(" (UID ").append(in.currentUid).append(")");
   sb.append("\n• ").append(Lang.pick("Level: ", "المستوى: ")).append(levelLabel(in.requestedLevel));
+  long leaseDurMs = defaultLeaseDurationMs(in.requestedLevel);
+  if (leaseDurMs > 0L) {
+   sb.append("\n• ").append(Lang.pick("Bounded lease: ", "مدة القيد المؤقت: "))
+     .append(leaseDurMs / 3_600_000L).append(Lang.pick("h (auto-restores if unchanged)", " س (استرجاع تلقائي إن لم يُعدَّل يدويًا)"));
+  }
   if (liveBucket != null && !liveBucket.isEmpty()) {
    sb.append("\n• ").append(Lang.pick("Standby bucket: ", "حالة السكون: ")).append(liveBucket);
    if (!res.targetBucket.isEmpty()) sb.append(" → ").append(res.targetBucket);

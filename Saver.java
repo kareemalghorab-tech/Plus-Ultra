@@ -78,7 +78,7 @@ class Saver {
   try{
    BatteryInfo.Snapshot b=preloaded!=null?preloaded:BatteryInfo.read(c);
    if(b.isChargingOrFull()){
-    invalidateDecisionEvidence("charging_started");
+    invalidateDecisionEvidence(c, "charging_started");
     return;
    }
    if(b.screenOn!=0||b.level<=15||b.thermalStatus>=2)return;
@@ -89,11 +89,73 @@ class Saver {
    if(!ShizukuBridge.hasDumpPermission(c)&&!ShizukuBridge.hasShizukuPermission(c))return;
    p.edit().putLong("last_idle_attempt",now).apply();
    ShizukuBridge.CmdResult cmd=ShizukuBridge.exec(c,new String[]{"dumpsys","batterystats","--charged"},true);
-   if(cmd.ok&&scanEnabled(c))setCachedStats(BatteryStatsParser.parse(cmd.output,c.getPackageName()));
+   if(cmd.ok&&scanEnabled(c))setCachedStats(c, BatteryStatsParser.parse(cmd.output,c.getPackageName()));
   }catch(RuntimeException ignored){}finally{scanning.set(false);}
  }
+ static final String PREFS_EVIDENCE_BASELINE = "evidence_baseline";
+ static final String KEY_BASELINE_DATA = "minimal_v1";
+
+ static int currentBootCount(Context c) {
+  if (c == null) return -1;
+  try {
+   return android.provider.Settings.Global.getInt(c.getContentResolver(), android.provider.Settings.Global.BOOT_COUNT, -1);
+  } catch (RuntimeException ignored) {
+   return -1;
+  }
+ }
+
+ static void clearPersistedBaseline(Context c) {
+  if (c == null) return;
+  try {
+   c.getSharedPreferences(PREFS_EVIDENCE_BASELINE, 0).edit().remove(KEY_BASELINE_DATA).commit();
+  } catch (RuntimeException ignored) {}
+ }
+
+ private static void savePersistedBaseline(Context c, BatteryInfo.Snapshot b, long nowWall) {
+  if (c == null) return;
+  try {
+   int chg = (b != null && b.isChargingOrFull()) ? 1 : 0;
+   int cc = b != null && b.chargeCounterUah > 0 && b.chargeCounterUah <= Integer.MAX_VALUE ? (int)b.chargeCounterUah : -1;
+   EvidenceValidator.PersistedBaseline pb = EvidenceValidator.exportBaselineFrom(
+    EVIDENCE, currentBootCount(c), chg, cc, nowWall);
+   if (pb != null) {
+    c.getSharedPreferences(PREFS_EVIDENCE_BASELINE, 0).edit().putString(KEY_BASELINE_DATA, pb.encode()).commit();
+   }
+  } catch (RuntimeException ignored) {}
+ }
+
+ /** Restores bounded minimal baseline metadata after process death; invalidates on reboot/charge/drift. */
+ static synchronized EvidenceValidator.Result restoreBaselineIfNeeded(Context c) {
+  if (c == null) return new EvidenceValidator.Result(EvidenceValidator.GRADE_INFO, false, "baseline_missing", "");
+  if (!EVIDENCE.currentEpoch().isEmpty() || "baseline_restored".equals(EVIDENCE.lastStatusCode())) {
+   return new EvidenceValidator.Result(EvidenceValidator.GRADE_RECOMMEND, true, "ok", EvidenceValidator.reasonText("ok"));
+  }
+  String raw = c.getSharedPreferences(PREFS_EVIDENCE_BASELINE, 0).getString(KEY_BASELINE_DATA, null);
+  if (raw == null || raw.isEmpty()) {
+   return new EvidenceValidator.Result(EvidenceValidator.GRADE_INFO, false, "baseline_missing", "");
+  }
+  BatteryInfo.Snapshot b = BatteryInfo.read(c);
+  int chg = (b != null && b.isChargingOrFull()) ? 1 : 0;
+  int cc = b != null && b.chargeCounterUah > 0 && b.chargeCounterUah <= Integer.MAX_VALUE ? (int)b.chargeCounterUah : -1;
+  EvidenceValidator.Result res = EvidenceValidator.restoreBaselineInto(
+   EVIDENCE, raw, currentBootCount(c), chg, cc,
+   android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis(), EvidenceValidator.MAX_DIFF_GAP_MS);
+  if (!res.eligible) {
+   clearPersistedBaseline(c);
+   DiagLog.record(c, "evidence", "baseline_invalid", false, 0, res.reasonCode);
+  } else {
+   DiagLog.record(c, "evidence", "baseline_restored", true, 0, "continuity_only_no_stale_actions");
+  }
+  return res;
+ }
+
  static synchronized void resetEvidence(){EVIDENCE.resetAll();statsTime=0;statsWallTime=0;}
+ static synchronized void resetEvidence(Context c){resetEvidence();clearPersistedBaseline(c);}
  static synchronized void invalidateDecisionEvidence(String reasonCode){EVIDENCE.invalidateDecisionEvidence(reasonCode);}
+ static synchronized void invalidateDecisionEvidence(Context c, String reasonCode){
+  EVIDENCE.invalidateDecisionEvidence(reasonCode);
+  clearPersistedBaseline(c);
+ }
  static String evidenceStatusLabel(){return EVIDENCE.statusText();}
  static String lastEvidenceRejectionCode(){return EVIDENCE.lastRejectionCode();}
  static long lastStatsWallMs(){return statsWallTime;}
@@ -124,6 +186,9 @@ class Saver {
  }
 
  static synchronized void setCachedStats(BatteryStatsParser.Report r) {
+  setCachedStats(null, r);
+ }
+ static synchronized void setCachedStats(Context c, BatteryStatsParser.Report r) {
   long nowElapsed=android.os.SystemClock.elapsedRealtime();
   long nowWall=System.currentTimeMillis();
   EvidenceValidator.Result res=EVIDENCE.recordSnapshot(r, nowElapsed, nowWall);
@@ -137,6 +202,9 @@ class Saver {
     statsTime=nowElapsed;
     statsWallTime=nowWall;
    }
+   clearPersistedBaseline(c);
+  } else if (c != null && r != null && !"window_too_short".equals(res.reasonCode) && EvidenceValidator.hasVerifiedEpoch(r)) {
+   savePersistedBaseline(c, BatteryInfo.read(c), nowWall);
   }
  }
  private static synchronized BatteryStatsParser.Report actionDelta(long applied){
@@ -165,6 +233,130 @@ class Saver {
  static long evidenceGeneration() { return EVIDENCE.evidenceGeneration(); }
  static String evidenceEpoch() { return EVIDENCE.currentEpoch(); }
  static boolean isChargingBoundaryActive() { return EVIDENCE.isChargingBoundary(); }
+
+ /** Shared production provider for 3.5A: reads verified Tracker delta + real timestamps, live audio conservatively, and full protected sets. */
+ static DrainAnomalyEngine.CorrelatedEvidenceInput buildDrainEvidenceInput(Context c, long nowWallMs, long nowElapsedMs) {
+  EvidenceValidator.CorrelationSnapshot cs = EVIDENCE.getVerifiedCorrelationSnapshot(
+   nowElapsedMs, nowWallMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS);
+  boolean activeCall = false;
+  boolean activePlayback = false;
+  boolean audioUnknown = false;
+  boolean activeNav = isNavigationGuardActive(c, nowWallMs);
+  if (c == null) {
+   audioUnknown = true;
+  } else {
+   try {
+    android.media.AudioManager am = (android.media.AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+    if (am == null) audioUnknown = true;
+    else {
+     activeCall = am.getMode() != android.media.AudioManager.MODE_NORMAL;
+     activePlayback = am.isMusicActive();
+    }
+   } catch (RuntimeException ignored) {
+    audioUnknown = true;
+   }
+  }
+  Set<String> prot = collectProtectedSet(c);
+  String verTag = c == null ? "" : (AppVersion.label(c) + " (self-update only)");
+  long verAt = c == null ? 0L : Main.prefs(c).getLong("app_version_changed_at", 0L);
+  return DrainAnomalyEngine.buildInputFromSnapshot(
+   cs, nowWallMs, EvidenceValidator.MAX_EVIDENCE_AGE_MS,
+   activeCall, activeNav, activePlayback, audioUnknown,
+   verTag, verAt, prot);
+ }
+
+ static Set<String> collectProtectedSet(Context c) {
+  HashSet<String> out = new HashSet<>(AppPolicy.CORE_INTEGRITY);
+  if (c == null) return out;
+  try { out.addAll(AppController.getUserAddedWhitelist(c)); } catch (RuntimeException ignored) {}
+  try {
+   Map<String, String> pols = AppController.getAllPolicies(c);
+   Set<String> added = AppController.getUserAddedWhitelist(c);
+   Set<String> removed = AppController.getUserRemovedWhitelist(c);
+   if (pols != null) {
+    for (String pkg : pols.keySet()) {
+     if (!AppPolicy.canAutoRestrict(pkg, pols, added, removed)) out.add(pkg);
+    }
+   }
+  } catch (RuntimeException ignored) {}
+  try {
+   AppControlEngine.RuntimeProtected rt = AppController.collectRuntimeProtected(c);
+   if (rt != null) {
+    out.addAll(rt.activeCalls);
+    out.addAll(rt.activeMedia);
+    out.addAll(rt.activeNavigation);
+    out.addAll(rt.accessibilityServices);
+    out.addAll(rt.vpnApps);
+    out.addAll(rt.deviceAdmins);
+    if (!rt.activeForegroundPkg.isEmpty()) out.add(rt.activeForegroundPkg);
+    if (!rt.defaultDialer.isEmpty()) out.add(rt.defaultDialer);
+    if (!rt.defaultSms.isEmpty()) out.add(rt.defaultSms);
+    if (!rt.defaultIme.isEmpty()) out.add(rt.defaultIme);
+    if (!rt.defaultLauncher.isEmpty()) out.add(rt.defaultLauncher);
+   }
+  } catch (RuntimeException ignored) {}
+  return out;
+ }
+
+ /** Shared bundle separating persisted AI action impact from manual tips baseline (3.5E). */
+ static final class MatchedImpactBundle {
+  final SavingsCalculator.ActionImpactReport aiImpact;
+  final SavingsCalculator.ActionImpactReport tipsImpact;
+  final String latestAiActionPkg;
+  final String latestAiActionStatus;
+  final long latestAiActionAtMs;
+  final int aiActionCount;
+  final int aiKeptCount;
+  final int aiRolledBackCount;
+
+  MatchedImpactBundle(SavingsCalculator.ActionImpactReport aiImpact,
+                      SavingsCalculator.ActionImpactReport tipsImpact,
+                      String latestAiActionPkg, String latestAiActionStatus,
+                      long latestAiActionAtMs, int aiActionCount,
+                      int aiKeptCount, int aiRolledBackCount) {
+   this.aiImpact = aiImpact;
+   this.tipsImpact = tipsImpact;
+   this.latestAiActionPkg = latestAiActionPkg == null ? "" : latestAiActionPkg;
+   this.latestAiActionStatus = latestAiActionStatus == null ? "" : latestAiActionStatus;
+   this.latestAiActionAtMs = latestAiActionAtMs;
+   this.aiActionCount = aiActionCount;
+   this.aiKeptCount = aiKeptCount;
+   this.aiRolledBackCount = aiRolledBackCount;
+  }
+ }
+
+ static MatchedImpactBundle buildMatchedImpactBundle(Context c, List<Model.Point> rows,
+                                                     long evalCutoffMs, double selfDrainMah) {
+  long tipsAt = c == null ? 0L : TipsEngine.appliedAt(c);
+  Map<String, AdaptiveAi.ActionRecord> actions = Collections.emptyMap();
+  if (c != null) {
+   try { actions = Store.get(c).loadAiActions(); } catch (RuntimeException ignored) {}
+  }
+  ArrayList<Long> allTs = new ArrayList<>();
+  if (tipsAt > 0L) allTs.add(tipsAt);
+  AdaptiveAi.ActionRecord latestAi = null;
+  int total = 0, kept = 0, rb = 0;
+  for (AdaptiveAi.ActionRecord r : actions.values()) {
+   if (r == null) continue;
+   total++;
+   if (AdaptiveAi.STATUS_KEPT.equals(r.status)) kept++;
+   else if (AdaptiveAi.STATUS_ROLLED_BACK.equals(r.status)) rb++;
+   if (r.appliedAt > 0L) {
+    allTs.add(r.appliedAt);
+    if (latestAi == null || r.appliedAt > latestAi.appliedAt) latestAi = r;
+   }
+  }
+  long aiAt = latestAi != null ? latestAi.appliedAt : 0L;
+  SavingsCalculator.ActionImpactReport aiImp = SavingsCalculator.evaluateMatchedImpact(
+   rows, aiAt, evalCutoffMs, allTs, "ai_action", selfDrainMah);
+  SavingsCalculator.ActionImpactReport tipsImp = SavingsCalculator.evaluateMatchedImpact(
+   rows, tipsAt, evalCutoffMs, allTs, "manual_tip", selfDrainMah);
+  return new MatchedImpactBundle(
+   aiImp, tipsImp,
+   latestAi != null ? latestAi.pkg : "",
+   latestAi != null ? latestAi.status : "",
+   aiAt, total, kept, rb);
+ }
  static void recordVerifiedBgEpochs(Context c) {
   if (c == null) return;
   BatteryStatsParser.Report d = EVIDENCE.buildVerifiedActionDelta(
@@ -174,7 +366,9 @@ class Saver {
    EvidenceValidator.MAX_EVIDENCE_AGE_MS
   );
   if (d == null || !d.deltaVerified || d.epoch == null || d.epoch.isEmpty()) return;
-  String windowKey = d.epoch + ":" + (EVIDENCE.lastDeltaEndWallMs() / 3_600_000L);
+  if (d.timeOnBatteryMs <= EvidenceValidator.MIN_ACTION_WINDOW_MS) return;
+  String windowKey = d.epoch + ":" + (EVIDENCE.lastDeltaStartWallMs() / 60_000L)
+   + ":" + (EVIDENCE.lastDeltaEndWallMs() / 3_600_000L);
   for (BatteryStatsParser.AppDrain a : d.topApps) {
    if (!EvidenceValidator.isEligibleForAutoAction(a) || !AppControlEngine.hasPerUidBackgroundEvidence(a, false)) continue;
    int uid = AppController.resolveSingleAppUid(c, a.label);
@@ -199,8 +393,12 @@ class Saver {
  static long evidenceDeltaStartWallMs() { return EVIDENCE.lastDeltaStartWallMs(); }
 
  private static void evaluateAiRollbacks(Context c, List<Model.Point> rows) {
-  if (rows == null || rows.isEmpty()) return;
   synchronized (Saver.class) {
+   try {
+    if (AppController.hasPendingOwnership(c)) AppController.recoverPending(c);
+    if (AppController.hasActiveLease(c)) AppController.reconcileActiveLeases(c);
+   } catch (RuntimeException ignored) {}
+   if (rows == null || rows.isEmpty()) return;
    try {
     Store store = Store.get(c);
     Map<String, AdaptiveAi.ActionRecord> actions = store.loadAiActions();
@@ -295,7 +493,9 @@ class Saver {
   int chgFlag = b.isChargingOrFull() ? 1 : 0;
   if (lastChargingFlag != -1 && lastChargingFlag != chgFlag) {
    ShizukuBridge.invalidateBatteryStats();
-   invalidateDecisionEvidence(chgFlag == 1 ? "charging_started" : "charging_stopped");
+   invalidateDecisionEvidence(c, chgFlag == 1 ? "charging_started" : "charging_stopped");
+  } else if (chgFlag == 0) {
+   restoreBaselineIfNeeded(c);
   }
   lastChargingFlag = chgFlag;
   SharedPreferences data = Main.prefs(c);
@@ -322,11 +522,13 @@ class Saver {
   } catch (Exception ignored) {
   }
 
-  // Evaluate active Adaptive AI actions only when there is actually an applied action (PERF-05)
-  if(isActive&&!stop&&!paused&&rows!=null&&!rows.isEmpty()&&!checking.get()&&hasActiveAiActions(c)&&checking.compareAndSet(false,true)){
-   final List<Model.Point> snapshot=rows;
-   Context app=c.getApplicationContext();
-   Thread reviewThread=new Thread(()->{try{evaluateAiRollbacks(app,snapshot);}finally{checking.set(false);}},"PulseReview");
+  // Reconcile bounded leases (expiry, disable, protection, crash recovery) and active AI actions (PERF-05)
+  boolean needLeaseWork = AppController.hasAnyOwnership(c);
+  boolean needAiReview = isActive && !stop && !paused && rows != null && !rows.isEmpty() && hasActiveAiActions(c);
+  if ((needLeaseWork || needAiReview) && !checking.get() && checking.compareAndSet(false, true)) {
+   final List<Model.Point> snapshot = rows;
+   Context app = c.getApplicationContext();
+   Thread reviewThread = new Thread(() -> { try { evaluateAiRollbacks(app, snapshot); } finally { checking.set(false); } }, "PulseReview");
    reviewThread.setDaemon(true);
    reviewThread.start();
   }

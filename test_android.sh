@@ -27,3 +27,4 @@ java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase2
 java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase3DAndroidTest
 java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase3EAndroidTest
 java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase34AAndroidTest
+java -cp "out/test_android:out/classes:$ANDROID_JAR_PATH" eg.kareem.pulse.Phase35AndroidTest

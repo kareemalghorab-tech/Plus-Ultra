@@ -258,6 +258,9 @@ class AppController {
  }
 
  static AppControlEngine.RuntimeProtected collectRuntimeProtected(Context c) {
+  if (c == null) return AppControlEngine.RuntimeProtected.unknown();
+  long now = System.currentTimeMillis();
+  boolean audioKnown = false;
   boolean inCall = false;
   boolean mediaActive = false;
   HashSet<String> a11y = new HashSet<>();
@@ -273,8 +276,11 @@ class AppController {
     int mode = am.getMode();
     inCall = (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_RINGTONE);
     mediaActive = am.isMusicActive();
+    audioKnown = true;
    }
-  } catch (Exception ignored) {}
+  } catch (RuntimeException ignored) {
+   audioKnown = false;
+  }
   try {
    AccessibilityManager acm = c.getSystemService(AccessibilityManager.class);
    if (acm != null) {
@@ -322,9 +328,45 @@ class AppController {
    String s = Telephony.Sms.getDefaultSmsPackage(c);
    if (s != null) sms = s;
   } catch (Exception ignored) {}
+  boolean recentAvail = false;
+  String activeFg = "";
+  long bestFgTs = 0L;
+  HashSet<String> recent = new HashSet<>();
+  try {
+   if (TipsEngine.hasUsageStats(c)) {
+    android.app.usage.UsageStatsManager usm = c.getSystemService(android.app.usage.UsageStatsManager.class);
+    if (usm != null && now > AppControlEngine.RECENT_APP_WINDOW_MS) {
+     long start = now - AppControlEngine.RECENT_APP_WINDOW_MS;
+     long fgCutoff = now - 2L * 60_000L;
+     List<android.app.usage.UsageStats> stats = usm.queryUsageStats(
+      android.app.usage.UsageStatsManager.INTERVAL_BEST, start, now
+     );
+     if (stats != null && !stats.isEmpty()) {
+      recentAvail = true;
+      for (android.app.usage.UsageStats us : stats) {
+       if (us == null || us.getPackageName() == null) continue;
+       long lastUsed = us.getLastTimeUsed();
+       if (lastUsed >= start) {
+        recent.add(us.getPackageName());
+        if (lastUsed >= fgCutoff && lastUsed >= bestFgTs) {
+         bestFgTs = lastUsed;
+         activeFg = us.getPackageName();
+        }
+       }
+      }
+     }
+    }
+   }
+  } catch (RuntimeException ignored) {
+   recentAvail = false;
+   recent.clear();
+   activeFg = "";
+  }
+  boolean navGuardActive = Saver.isNavigationGuardActive(c, now);
   return new AppControlEngine.RuntimeProtected(
-   inCall, mediaActive, "", Collections.emptySet(), Collections.emptySet(), Collections.emptySet(),
-   a11y, vpn, ime, launcher, admins, dialer, sms
+   inCall, mediaActive, activeFg, Collections.emptySet(), Collections.emptySet(), Collections.emptySet(),
+   a11y, vpn, ime, launcher, admins, dialer, sms, recent,
+   recentAvail, audioKnown, navGuardActive
   );
  }
 
@@ -424,7 +466,7 @@ class AppController {
      collectRuntimeProtected(app), in.expectedBucket, liveFreshBucket,
      in.ownsExistingL2, in.reasonSummary,
      in.expectedUid > 0 ? in.expectedUid : in.currentUid,
-     in.expectedEpoch, in.expectedEvidenceGen, freshGen
+     in.expectedEpoch, in.expectedEvidenceGen, freshGen, true
     );
     return AppControlEngine.evaluateGate(live);
    }
@@ -445,10 +487,48 @@ class AppController {
   });
  }
 
+ private static void recordDecision(Context c, String pkg, int uid, String actionType,
+                                    String prevState, String newState, String code, boolean verified) {
+  if (c == null) return;
+  try {
+   long now = System.currentTimeMillis();
+   String cleanCode = FeedbackEngine.sanitizeReasonCode(code);
+   if (cleanCode.isEmpty()) cleanCode = FeedbackEngine.ACTION_NON_INTERVENTION.equals(actionType) ? "observe_only" : "other";
+   String key = FeedbackEngine.buildEventKey(pkg == null ? "" : pkg, uid, now, actionType, cleanCode + ":" + (now % 1000L));
+   Store.get(c.getApplicationContext()).insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+    key, now, pkg == null ? "" : pkg, uid, actionType,
+    prevState == null ? "" : prevState, newState == null ? "" : newState,
+    cleanCode, verified ? "high" : "insufficient",
+    "", cleanCode,
+    FeedbackEngine.ACTION_APPLY.equals(actionType) ? FeedbackEngine.OUTCOME_PENDING
+     : (FeedbackEngine.ACTION_UNDO.equals(actionType) || FeedbackEngine.ACTION_ROLLBACK.equals(actionType) ? FeedbackEngine.OUTCOME_ROLLED_BACK
+     : FeedbackEngine.OUTCOME_UNKNOWN),
+    FeedbackEngine.ACTION_ROLLBACK.equals(actionType) ? FeedbackEngine.RB_DONE : FeedbackEngine.RB_NONE,
+    cleanCode, verified
+   ));
+  } catch (RuntimeException ignored) {}
+ }
+
  /** Strict Phase 3D apply entrypoint using full GateInput, fresh reads, and pre-write ownership. */
  static AppControlEngine.MutationOutcome applyControlled(Context c, AppControlEngine.GateInput in, String expectedBucket) {
   synchronized (MUTATION_LOCK) {
-   return newCoordinator(c).apply(in, expectedBucket);
+   AppControlEngine.MutationOutcome out = newCoordinator(c).apply(in, expectedBucket);
+   String pkg = in != null ? in.pkg : "";
+   int uid = (out.record != null && out.record.uid > 0) ? out.record.uid : (in != null ? in.currentUid : -1);
+   String prev = out.record != null ? out.record.prevBucket : (expectedBucket != null ? expectedBucket : "");
+   String target = out.record != null ? out.record.targetBucket : "";
+   if (out.ok) {
+    if (in != null && in.requestedLevel <= AppControlEngine.LEVEL_RECOMMEND) {
+     recordDecision(c, pkg, uid, FeedbackEngine.ACTION_NON_INTERVENTION, prev, prev, out.code, true);
+    }
+    // Note: callers (Main.runAdaptiveAiPlan / Preview L2 / Preview L3) also insert detailed ACTION_APPLY rows.
+   } else {
+    boolean isFail = "ownership_persist_failed".equals(out.code) || "write_failed".equals(out.code)
+     || "verify_failed".equals(out.code) || "verify_pending".equals(out.code);
+    recordDecision(c, pkg, uid, isFail ? FeedbackEngine.ACTION_FAIL : FeedbackEngine.ACTION_SKIP,
+     prev, target, out.code, false);
+   }
+   return out;
   }
  }
 
@@ -482,7 +562,7 @@ class AppController {
    false, getAppAuth(c, pkg, uid),
    getAllPolicies(c), getUserAddedWhitelist(c), getUserRemovedWhitelist(c),
    collectRuntimeProtected(c), expected, null, false, "",
-   uid, epoch, gen, gen
+   uid, epoch, gen, gen, true
   );
   return applyControlled(c, in, expected).ok;
  }
@@ -498,9 +578,16 @@ class AppController {
    AppControlEngine.OwnershipRecord existing = loadOwnership(c, pkg);
    if (existing == null || !AppControlEngine.isValidAppUid(existing.uid)) {
     DiagLog.record(c.getApplicationContext(), "appctl", "restore_deny " + pkg, false, -1, "no_verified_ownership");
+    recordDecision(c, pkg, -1, FeedbackEngine.ACTION_SKIP, "", prevBucket, "no_baseline", false);
     return false;
    }
-   return newCoordinator(c).rollback(pkg, "restore").ok;
+   AppControlEngine.MutationOutcome rb = newCoordinator(c).rollback(pkg, "restore");
+   if (!rb.ok) {
+    String aType = "manual_conflict".equals(rb.code) ? FeedbackEngine.ACTION_MANUAL_CONFLICT
+     : ("identity_mismatch".equals(rb.code) ? FeedbackEngine.ACTION_IDENTITY_MISMATCH : FeedbackEngine.ACTION_FAIL);
+    recordDecision(c, pkg, existing.uid, aType, existing.targetBucket, prevBucket, rb.code, false);
+   }
+   return rb.ok;
   }
  }
 
@@ -512,6 +599,127 @@ class AppController {
   synchronized (MUTATION_LOCK) {
    return newCoordinator(c).recoverPending();
   }
+ }
+
+ static boolean hasAnyOwnership(Context c) {
+  return AppControlEngine.hasActiveOrPending(loadAllOwnership(c));
+ }
+
+ static boolean hasActiveLease(Context c) {
+  for (AppControlEngine.OwnershipRecord r : loadAllOwnership(c)) {
+   if (r != null && AppControlEngine.OWN_APPLIED.equals(r.state)) return true;
+  }
+  return false;
+ }
+
+ /** True when global Emergency Stop, L0 Observe-only, or explicit Saver stop disables active leases. */
+ static boolean isAutoControlDisabled(Context c) {
+  SharedPreferences p = Main.prefs(c);
+  if (p.getBoolean("autopilot_stop", false)) return true;
+  if (p.getInt("autopilot_level", AutopilotEngine.LEVEL_RECOMMEND) == AppControlEngine.LEVEL_OBSERVE) return true;
+  return Saver.state(c).getBoolean("stop", false);
+ }
+
+ /**
+  * Reconciles active bounded leases off the UI thread.
+  * Restores ONLY owned unchanged apps when disabled/stopped, expired, protected/recent/active,
+  * or authorization revoked. Fails closed (defers, keeping ownership) if Shizuku permission is gone.
+  */
+ static AppControlEngine.RecoveryReport reconcileActiveLeases(Context c) {
+  if (!hasActiveLease(c)) {
+   return new AppControlEngine.RecoveryReport(0, 0, 0, 0, 0, 0);
+  }
+  final Context app = c.getApplicationContext();
+  final boolean shzOk = ShizukuBridge.hasShizukuPermission(app);
+  if (!shzOk) {
+   DiagLog.record(app, "appctl", "lease_defer_all", false, -1, "shizuku_permission_missing");
+   return new AppControlEngine.RecoveryReport(0, 0, 0, 0, 0, loadAllOwnership(app).size());
+  }
+  synchronized (MUTATION_LOCK) {
+   final Map<String, String> policies = getAllPolicies(app);
+   final Set<String> added = getUserAddedWhitelist(app);
+   final Set<String> removed = getUserRemovedWhitelist(app);
+   final AppControlEngine.RuntimeProtected rt = collectRuntimeProtected(app);
+   return newCoordinator(app).reconcileLeases(new AppControlEngine.LeasePolicy() {
+    public boolean isAutoControlDisabled() {
+     return AppController.isAutoControlDisabled(app);
+    }
+
+    public boolean isPermissionAvailable() {
+     return ShizukuBridge.hasShizukuPermission(app);
+    }
+
+    public String restoreReasonIfInvalid(AppControlEngine.OwnershipRecord rec, long nowMs) {
+     AppControlEngine.ProtectionResult pr = AppControlEngine.checkProtection(rec.pkg, policies, added, removed, rt);
+     if (pr.isProtected) return "protected:" + pr.code;
+     AppControlEngine.AppAuth auth = getAppAuth(app, rec.pkg, rec.uid);
+     if (rec.level == AppControlEngine.LEVEL_RARE && (!auth.l2Authorized || auth.l2BoundUid != rec.uid)) {
+      return "auth_revoked";
+     }
+     if (rec.level == AppControlEngine.LEVEL_RESTRICTED && (!auth.l3OptIn || auth.l3BoundUid != rec.uid)) {
+      return "auth_revoked";
+     }
+     return "";
+    }
+
+    public void onLeaseRestored(AppControlEngine.OwnershipRecord rec, String reason, long nowMs) {
+     try {
+      Store store = Store.get(app);
+      Map<String, AdaptiveAi.ActionRecord> actions = store.loadAiActions();
+      AdaptiveAi.ActionRecord act = actions != null ? actions.get(rec.pkg) : null;
+      if (act != null && AdaptiveAi.STATUS_ACTIVE.equals(act.status)) {
+       store.upsertAiAction(new AdaptiveAi.ActionRecord(
+        act.pkg, act.level, act.prevBucket, act.beforeRate, act.appliedAt,
+        act.afterRate, AdaptiveAi.STATUS_ROLLED_BACK, 0,
+        Lang.pick("Lease restored (" + reason + ")", "تم استرجاع القيد (" + reason + ")"),
+        act.beforeMahHr, act.beforeWlMinHr
+       ));
+      }
+      String ek = FeedbackEngine.buildEventKey(rec.pkg, rec.uid, rec.updatedAt, FeedbackEngine.ACTION_ROLLBACK, reason + ":" + (nowMs / 1000L));
+      store.insertAutopilotEvent(new FeedbackEngine.ActionEvent(
+       ek, nowMs, rec.pkg, rec.uid, FeedbackEngine.ACTION_ROLLBACK,
+       rec.targetBucket, rec.prevBucket, reason, "high",
+       Lang.pick("Restore original bucket", "استرجاع الحالة الأصلية"),
+       Lang.pick("Restored and verified fresh", "تم الاسترجاع والتحقق المباشر"),
+       FeedbackEngine.OUTCOME_ROLLED_BACK, FeedbackEngine.RB_DONE, reason, true
+      ));
+     } catch (RuntimeException ignored) {}
+    }
+   });
+  }
+ }
+
+ /** Activates Emergency Stop and restores all owned unchanged leases (call off UI thread). */
+ static AppControlEngine.RecoveryReport disableAndRestoreOwned(Context c) {
+  Main.prefs(c).edit().putBoolean("autopilot_stop", true).commit();
+  Saver.resetEvidence(c);
+  return reconcileActiveLeases(c);
+ }
+
+ /** Compact EN/AR summary of active bounded leases for the AI dashboard. */
+ static String activeLeaseSummary(Context c, long nowMs) {
+  List<AppControlEngine.OwnershipRecord> all = loadAllOwnership(c);
+  if (all.isEmpty()) return "";
+  StringBuilder sb = new StringBuilder();
+  int shown = 0;
+  for (AppControlEngine.OwnershipRecord r : all) {
+   if (r == null) continue;
+   if (shown > 0) sb.append('\n');
+   long remMin = AppControlEngine.leaseRemainingMin(r, nowMs);
+   String remTxt = remMin < 0 ? Lang.pick("legacy/no expiry", "قديم/بلا مهلة")
+    : (remMin == 0 ? Lang.pick("expired — pending restore", "منتهي — بانتظار الاسترجاع")
+    : (remMin + Lang.pick(" min left", " د متبقية")));
+   String lvl = r.level == AppControlEngine.LEVEL_RESTRICTED ? "L3" : (r.level == AppControlEngine.LEVEL_RARE ? "L2" : ("L" + r.level));
+   sb.append("• ").append(r.pkg).append(" [").append(lvl).append("] ")
+     .append(r.prevBucket).append(" → ").append(r.targetBucket)
+     .append(" • ").append(r.state).append(" • ").append(remTxt);
+   shown++;
+   if (shown >= 6) {
+    if (all.size() > shown) sb.append('\n').append("• +").append(all.size() - shown).append(Lang.pick(" more", " أخرى"));
+    break;
+   }
+  }
+  return sb.toString();
  }
 
  static Intent appInfoIntent(String pkg) {

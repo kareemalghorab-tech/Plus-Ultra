@@ -39,15 +39,25 @@ public class BootReceiver extends BroadcastReceiver {
     p.edit().remove("adaptive_interval_min").apply();
    }
    p.edit().remove("last_idle_attempt").apply();Saver.state(c).edit().remove("off_since").apply();
-   Saver.invalidateDecisionEvidence("reboot_detected");
-   if (Saver.active(c)) {
+   Saver.invalidateDecisionEvidence(c, "reboot_detected");
+   boolean saverOn = Saver.active(c);
+   boolean hasOwn = AppController.hasAnyOwnership(c);
+   if (saverOn || hasOwn) {
     final PendingResult pending = goAsync();
     final Context app = c.getApplicationContext();
     Thread t = new Thread(() -> {
      try {
-      Saver.run(app, false);
+      if (AppController.hasPendingOwnership(app)) {
+       AppController.recoverPending(app);
+      }
+      if (AppController.hasActiveLease(app)) {
+       AppController.reconcileActiveLeases(app);
+      }
+      if (Saver.active(app)) {
+       Saver.run(app, false);
+      }
      } catch (RuntimeException ex) {
-      android.util.Log.e("PulseK", "Boot saver resume failed", ex);
+      android.util.Log.e("PulseK", "Boot saver/lease resume failed", ex);
      } finally {
       pending.finish();
      }
